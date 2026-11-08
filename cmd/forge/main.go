@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -101,32 +102,46 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	jobTimeout := fs.Duration("job-timeout", 30*time.Second, "per-job deadline")
 	heartbeatInterval := fs.Duration("heartbeat-interval", time.Second, "how often a running job refreshes its heartbeat")
 	resources := fs.String("resources", "", "resource capacities, e.g. gpu=2,db=4")
+	logFormat := fs.String("log-format", "text", "log format: text or json")
+	logLevel := fs.String("log-level", "info", "log level: debug, info, warn, error")
 	if err := fs.Parse(args); err != nil {
 		return 2 // flag misuse is a usage error, like no-args in run
 	}
+	/*
+		The logger is built before any validation runs: a bad flag value is
+		still an event, and it must come out in the format and at the
+		threshold the operator asked for. slog.Handler owns encoding and
+		filtering, so every call site below only supplies fields — that is
+		what makes -log-format a one-line decision at the edge.
+	*/
+	log, err := newLogger(stderr, *logFormat, *logLevel)
+	if err != nil {
+		fmt.Fprintf(stderr, "forge: %v\n", err)
+		return 2 // no logger exists yet to report its own construction failure
+	}
 	caps, err := parseResources(*resources)
 	if err != nil {
-		fmt.Fprintf(stderr, "forge: -resources: %v\n", err)
+		log.Error("invalid -resources", "error", err)
 		return 2 // a typo'd capacity must not become "no limits"
 	}
 	if *workers < 1 {
-		fmt.Fprintln(stderr, "forge: -workers must be >= 1")
+		log.Error("-workers must be >= 1")
 		return 2 // a pool of zero would accept 202s and never run them
 	}
 	if *maxAttempts < 1 {
-		fmt.Fprintln(stderr, "forge: -max-attempts must be >= 1")
+		log.Error("-max-attempts must be >= 1")
 		return 2 // zero attempts would accept jobs and never run them
 	}
 	if *retryBackoff <= 0 {
-		fmt.Fprintln(stderr, "forge: -retry-backoff must be > 0")
+		log.Error("-retry-backoff must be > 0")
 		return 2 // a non-positive timer fires immediately: a hot retry loop
 	}
 	if *jobTimeout <= 0 {
-		fmt.Fprintln(stderr, "forge: -job-timeout must be > 0")
+		log.Error("-job-timeout must be > 0")
 		return 2 // every job would be cancelled the moment it starts
 	}
 	if *heartbeatInterval <= 0 {
-		fmt.Fprintln(stderr, "forge: -heartbeat-interval must be > 0")
+		log.Error("-heartbeat-interval must be > 0")
 		return 2 // time.NewTicker panics on a non-positive interval
 	}
 
@@ -151,7 +166,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	*/
 	requeue, err := recovery.Recover(st, recovery.Config{MaxAttempts: *maxAttempts})
 	if err != nil {
-		fmt.Fprintf(stderr, "forge: %v\n", err)
+		log.Error("recovery failed", "error", err)
 		return 1 // serving on a store we could not repair would hide the problem
 	}
 	srv := &http.Server{
@@ -164,7 +179,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	// only the listener knows.
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
-		fmt.Fprintf(stderr, "forge: %v\n", err)
+		log.Error("listen failed", "error", err)
 		return 1
 	}
 	/*
@@ -179,10 +194,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		close(workerDone) // closing (not just returning) lets the shutdown path JOIN
 	}()
 	if len(requeue) > 0 {
-		fmt.Fprintf(stderr, "forge: recovered %d job(s)\n", len(requeue))
+		log.Info("recovered jobs", "count", len(requeue))
 		for _, rec := range requeue {
 			if err := q.Enqueue(ctx, rec); err != nil {
-				fmt.Fprintf(stderr, "forge: requeue job %s: %v\n", rec.ID, err)
+				log.Error("requeue failed", "job", rec.ID, "error", err)
 			}
 		}
 	}
@@ -228,10 +243,49 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 0
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			fmt.Fprintf(stderr, "forge: %v\n", err)
+			log.Error("serve failed", "error", err)
 			return 1
 		}
 		return 0
+	}
+}
+
+/*
+newLogger is the only place a slog.Handler is chosen. Logger values are cheap
+copies of a handler; constructing one per process at the edge keeps format and
+level policy out of every package that logs.
+*/
+func newLogger(w io.Writer, format, level string) (*slog.Logger, error) {
+	lvl, err := parseLevel(level)
+	if err != nil {
+		return nil, err
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	switch format {
+	case "text":
+		return slog.New(slog.NewTextHandler(w, opts)), nil
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, opts)), nil
+	default:
+		return nil, fmt.Errorf("unknown log format %q (want text or json)", format)
+	}
+}
+
+// parseLevel maps the CLI's four names onto slog's ordered levels. An unknown
+// name is an error rather than a silent default: a typo must not quietly hide
+// debug lines an operator expected.
+func parseLevel(s string) (slog.Level, error) {
+	switch s {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("unknown log level %q (want debug, info, warn, error)", s)
 	}
 }
 

@@ -1084,3 +1084,52 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// TestNewLoggerHonorsFormatAndLevel pins that the handler — not any call
+// site — decides the encoding and the threshold.
+func TestNewLoggerHonorsFormatAndLevel(t *testing.T) {
+	var buf bytes.Buffer
+	log, err := newLogger(&buf, "json", "warn")
+	if err != nil {
+		t.Fatalf("newLogger: %v", err)
+	}
+	log.Info("dropped")
+	log.Error("kept", "n", 2)
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("lines = %d (%q), want 1", len(lines), buf.String())
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("line is not JSON: %v (%q)", err, lines[0])
+	}
+	if rec["msg"] != "kept" {
+		t.Errorf("msg = %v, want kept", rec["msg"])
+	}
+}
+
+func TestNewLoggerRejectsUnknownFormatAndLevel(t *testing.T) {
+	for _, tc := range []struct{ format, level string }{
+		{"yaml", "info"},
+		{"text", "loud"},
+	} {
+		if _, err := newLogger(io.Discard, tc.format, tc.level); err == nil {
+			t.Errorf("newLogger(%q, %q) = nil error, want an error", tc.format, tc.level)
+		}
+	}
+}
+
+// TestRunServeLogsValidationErrorAsJSON pins the ordering: the logger exists
+// before the flag values it must report on are validated.
+func TestRunServeLogsValidationErrorAsJSON(t *testing.T) {
+	var stderr bytes.Buffer
+	code := runServe(context.Background(),
+		[]string{"-log-format", "json", "-resources", "nope"}, io.Discard, &stderr)
+	if code != 2 {
+		t.Fatalf("runServe(-resources nope) = %d, want 2", code)
+	}
+	if !json.Valid(bytes.TrimSpace(stderr.Bytes())) {
+		t.Errorf("stderr = %q, want one JSON object", stderr.String())
+	}
+}
