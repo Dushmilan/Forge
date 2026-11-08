@@ -209,10 +209,7 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 		// Compute the delay once: the log line must name the wait that
 		// actually happens, not a second evaluation of the same policy.
 		delay := backoffFor(w.cfg.Backoff, attempt)
-		w.m.Retry()
-		log.Info("job retrying", "attempt", attempt,
-			"delay_ms", delay.Milliseconds(), "error", err)
-		if !w.wait(ctx, execCtx, delay) {
+		if !w.backoff(log, ctx, execCtx, attempt, delay, err) {
 			if cerr := execCtx.Err(); cerr != nil {
 				w.finishCancelled(log, rec, cerr)
 			} else {
@@ -225,6 +222,26 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 			return
 		}
 	}
+}
+
+/*
+backoff waits out the retry delay. It is a method on Worker because the retry
+counter is part of the decision: a wait that is interrupted by shutdown or
+cancellation never becomes another attempt.
+*/
+func (w *Worker) backoff(log *slog.Logger, ctx, execCtx context.Context, attempt int, delay time.Duration, cause error) bool {
+	if !w.wait(ctx, execCtx, delay) {
+		return false
+	}
+	/*
+		A retry is counted only once the wait survives both contexts. If
+		shutdown or a cancel ends the backoff, no next attempt exists, so
+		claiming one here would make retries contradict attempts_started.
+	*/
+	w.m.Retry()
+	log.Info("job retrying", "attempt", attempt,
+		"delay_ms", delay.Milliseconds(), "error", cause)
+	return true
 }
 
 /*

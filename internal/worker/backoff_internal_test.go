@@ -2,9 +2,17 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/Dushmilan/Forge/internal/metrics"
 )
 
 /*
@@ -69,4 +77,50 @@ func TestWaitPrefersJobCancelOverReadyTimer(t *testing.T) {
 			t.Fatalf("iteration %d: wait returned true with the job context already cancelled", i)
 		}
 	}
+}
+
+/*
+TestBackoffCountsRetryOnlyAfterWait pins retry semantics: a retry is an attempt
+that actually happens. If either context ends during the wait, Handle returns
+without a next attempt, so the counter and the "job retrying" event must not
+have claimed one. A pre-cancelled context makes the outcome deterministic
+without sleeping.
+*/
+func TestBackoffCountsRetryOnlyAfterWait(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cancelled := metrics.New()
+	w := &Worker{m: cancelled}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if w.backoff(log, ctx, context.Background(), 1, time.Hour, errors.New("boom")) {
+		t.Fatal("backoff returned true with the lifecycle context cancelled")
+	}
+	if got := counterValue(t, cancelled, "retries"); got != 0 {
+		t.Errorf("retries = %d after a cancelled backoff, want 0", got)
+	}
+
+	completed := metrics.New()
+	w = &Worker{m: completed}
+	if !w.backoff(log, context.Background(), context.Background(), 1, time.Millisecond, errors.New("boom")) {
+		t.Fatal("backoff returned false with both contexts live")
+	}
+	if got := counterValue(t, completed, "retries"); got != 1 {
+		t.Errorf("retries = %d after a completed backoff, want 1", got)
+	}
+}
+
+func counterValue(t *testing.T, m *metrics.Metrics, key string) int64 {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("metrics body: %v", err)
+	}
+	var v int64
+	if err := json.Unmarshal(body[key], &v); err != nil {
+		t.Fatalf("metric %q: %v", key, err)
+	}
+	return v
 }

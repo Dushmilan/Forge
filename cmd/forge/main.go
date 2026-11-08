@@ -277,16 +277,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	select {
 	case <-ctx.Done():
-		// Shutdown stops accepting and waits for in-flight requests; a
-		// deadline caps the wait so a stuck handler cannot hang shutdown
-		// forever.
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if adminSrv != nil {
-			_ = adminSrv.Shutdown(shutdownCtx)
-		}
+		/*
+			Two servers, two budgets: a debug request can outlive its own
+			shutdown without spending the job API's drain time.
+		*/
+		shutdownServers(srv, adminSrv, 5*time.Second, 2*time.Second)
 		<-adminDone
-		_ = srv.Shutdown(shutdownCtx)
 		// Belt and braces: if Shutdown raced ahead of Serve registering the
 		// listener, closing it ourselves still guarantees Serve returns.
 		// net.ErrClosed (from that close) and http.ErrServerClosed (from
@@ -322,6 +318,22 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 		return 0
 	}
+}
+
+/*
+shutdownServers drains the debug server first, then the job API, each with its
+own deadline. One shared context let a 30s CPU profile consume the whole API
+budget; the diagnostic surface must never delay real request draining.
+*/
+func shutdownServers(apiSrv, adminSrv *http.Server, apiTimeout, adminTimeout time.Duration) {
+	if adminSrv != nil {
+		adminCtx, cancelAdmin := context.WithTimeout(context.Background(), adminTimeout)
+		_ = adminSrv.Shutdown(adminCtx)
+		cancelAdmin()
+	}
+	apiCtx, cancelAPI := context.WithTimeout(context.Background(), apiTimeout)
+	defer cancelAPI()
+	_ = apiSrv.Shutdown(apiCtx)
 }
 
 /*

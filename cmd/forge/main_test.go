@@ -1235,3 +1235,60 @@ func TestRunServeDebugBindFailureExitsBeforeServing(t *testing.T) {
 		t.Errorf("stdout = %q, want no listener announced", stdout.String())
 	}
 }
+
+/*
+TestShutdownServersGivesEachServerItsOwnBudget pins the fix for a shared
+deadline: a debug request that outlives shutdown must consume only the admin
+budget, leaving the API its full drain time. The admin handler signals that it
+is running, so the test never races the request with the cancel.
+*/
+func TestShutdownServersGivesEachServerItsOwnBudget(t *testing.T) {
+	entered := make(chan struct{})
+	admin := &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		select {} // hold the connection past the admin deadline
+	})}
+	adminLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminDone := make(chan struct{})
+	go func() {
+		defer close(adminDone)
+		_ = admin.Serve(adminLn)
+	}()
+
+	api := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})}
+	apiLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiDone := make(chan struct{})
+	go func() {
+		defer close(apiDone)
+		_ = api.Serve(apiLn)
+	}()
+
+	go func() {
+		resp, err := http.Get("http://" + adminLn.Addr().String() + "/debug/vars")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+
+	start := time.Now()
+	shutdownServers(api, admin, 2*time.Second, 50*time.Millisecond)
+	elapsed := time.Since(start)
+
+	admin.Close() // force the stuck connection closed so the goroutines end
+	api.Close()
+	<-adminDone
+	<-apiDone
+
+	if elapsed >= time.Second {
+		t.Errorf("shutdownServers took %v; the admin budget must not consume the API budget", elapsed)
+	}
+}
