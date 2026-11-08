@@ -1,8 +1,11 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,10 +19,18 @@ import (
 
 	"github.com/Dushmilan/Forge/internal/api"
 	"github.com/Dushmilan/Forge/internal/job"
+	"github.com/Dushmilan/Forge/internal/metrics"
 	"github.com/Dushmilan/Forge/internal/queue"
 	"github.com/Dushmilan/Forge/internal/resource"
 	"github.com/Dushmilan/Forge/internal/store"
 )
+
+// discardLogger keeps the tests that do not assert on logs quiet. A *slog.Logger
+// is a required collaborator, the same way a queue is: the server has no
+// sensible default of its own.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 // fakeCanceller records the ids the API asked to stop. Cancellation itself
 // belongs to the worker; the API test only pins the hand-off.
@@ -47,7 +58,16 @@ func newServer(t *testing.T) (*api.Server, *store.Store, *queue.Queue, *fakeCanc
 	st := store.New(t.TempDir())
 	q := queue.New()
 	c := &fakeCanceller{}
-	return api.New(context.Background(), q, st, c, resource.New(nil)), st, q, c
+	return api.New(context.Background(), q, st, c, resource.New(nil), discardLogger(), metrics.New()), st, q, c
+}
+
+// newServerWithLogger is newServer with a logger the test can read back.
+func newServerWithLogger(t *testing.T, log *slog.Logger) (*api.Server, *store.Store, *queue.Queue, *fakeCanceller) {
+	t.Helper()
+	st := store.New(t.TempDir())
+	q := queue.New()
+	c := &fakeCanceller{}
+	return api.New(context.Background(), q, st, c, resource.New(nil), log, metrics.New()), st, q, c
 }
 
 // newServerWithResources is newServer with a pool that actually configures a
@@ -55,7 +75,7 @@ func newServer(t *testing.T) (*api.Server, *store.Store, *queue.Queue, *fakeCanc
 func newServerWithResources(t *testing.T, caps map[string]int) (*api.Server, *store.Store) {
 	t.Helper()
 	st := store.New(t.TempDir())
-	return api.New(context.Background(), queue.New(), st, &fakeCanceller{}, resource.New(caps)), st
+	return api.New(context.Background(), queue.New(), st, &fakeCanceller{}, resource.New(caps), discardLogger(), metrics.New()), st
 }
 
 // TestGetJobFound pins the happy path: 200, JSON content type, and a body
@@ -223,7 +243,10 @@ func TestPostJobStoreFailure500(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := queue.New()
-	srv := api.New(context.Background(), q, store.New(filepath.Join(blocker, "data")), &fakeCanceller{}, resource.New(nil))
+	var logs bytes.Buffer
+	srv := api.New(context.Background(), q, store.New(filepath.Join(blocker, "data")),
+		&fakeCanceller{}, resource.New(nil),
+		slog.New(slog.NewJSONHandler(&logs, nil)), metrics.New())
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/jobs",
@@ -236,6 +259,13 @@ func TestPostJobStoreFailure500(t *testing.T) {
 	var body map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Errorf("body is not JSON: %v", err)
+	}
+
+	// The status the client sees is the status the log reports, and a 5xx is
+	// the operator's signal to look: WARN, not INFO.
+	entry := decodeOneLog(t, &logs)
+	if entry["status"] != float64(500) || entry["level"] != "WARN" {
+		t.Errorf("500 log = %v, want status=500 level=WARN", entry)
 	}
 
 	// Nothing was enqueued: a worker started now must see an empty queue.
@@ -259,7 +289,7 @@ func TestPostJobStoreFailure500(t *testing.T) {
 func TestPostJobCancelledRequest503(t *testing.T) {
 	dir := t.TempDir()
 	q := queue.New()
-	srv := api.New(context.Background(), q, store.New(dir), &fakeCanceller{}, resource.New(nil))
+	srv := api.New(context.Background(), q, store.New(dir), &fakeCanceller{}, resource.New(nil), discardLogger(), metrics.New())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // as if the server were already shutting down
@@ -317,7 +347,7 @@ func TestPostBlockedEnqueueGets503OnServerShutdown(t *testing.T) {
 	st := store.New(t.TempDir())
 	q := queue.New()
 	sctx, scancel := context.WithCancel(context.Background())
-	srv := api.New(sctx, q, st, &fakeCanceller{}, resource.New(nil))
+	srv := api.New(sctx, q, st, &fakeCanceller{}, resource.New(nil), discardLogger(), metrics.New())
 
 	gate := make(chan struct{})
 	defer close(gate) // frees the worker's handler on the way out
@@ -948,4 +978,104 @@ func TestPostJobReplayComparesWholeIntent(t *testing.T) {
 	if replay.ID != original.ID {
 		t.Errorf("replay id = %q, want the original %q", replay.ID, original.ID)
 	}
+}
+
+/*
+TestHandlerLogsRequestsAtTheRightLevel pins the request middleware: a 4xx is
+INFO (the client's mistake, not the operator's emergency) and the log carries
+the status the client actually got, not the recorder's default.
+*/
+func TestHandlerLogsRequestsAtTheRightLevel(t *testing.T) {
+	var logs bytes.Buffer
+	srv, _, _, _ := newServerWithLogger(t, slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/ghost", nil))
+
+	entry := decodeOneLog(t, &logs)
+	if entry["msg"] != "http request" || entry["method"] != "GET" ||
+		entry["path"] != "/jobs/ghost" || entry["status"] != float64(404) {
+		t.Errorf("request log = %v", entry)
+	}
+	if entry["level"] != "INFO" {
+		t.Errorf("404 logged at %v, want INFO", entry["level"])
+	}
+	if _, ok := entry["duration_ms"]; !ok {
+		t.Errorf("request log has no duration_ms: %v", entry)
+	}
+}
+
+/*
+TestCreateJobCountsOnlyAcceptedSubmissions pins the counter's boundary. The
+increment happens after Enqueue succeeds and before the 202: a replay was
+already accepted by an earlier request, and a 503 means the queue refused the
+work, so neither is a new submission.
+*/
+func TestCreateJobCountsOnlyAcceptedSubmissions(t *testing.T) {
+	st := store.New(t.TempDir())
+	q := queue.New()
+	m := metrics.New()
+	srv := api.New(context.Background(), q, st, &fakeCanceller{}, resource.New(nil), discardLogger(), m)
+
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/jobs",
+			strings.NewReader(`{"command": ["true"]}`))
+		req.Header.Set("Idempotency-Key", "same-intent")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if code := post().Code; code != http.StatusAccepted {
+		t.Fatalf("first POST = %d, want 202", code)
+	}
+	if code := post().Code; code != http.StatusOK {
+		t.Fatalf("replay POST = %d, want 200", code)
+	}
+	if got := metricValue(t, m, "jobs_submitted"); got != 1 {
+		t.Errorf("jobs_submitted = %v, want 1 (replays do not count)", got)
+	}
+
+	// A submission the queue refuses is not accepted work: the handler answers
+	// 503 before the increment, so the counter stays at 1.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	req := httptest.NewRequest(http.MethodPost, "/jobs",
+		strings.NewReader(`{"command": ["true"]}`)).WithContext(cctx)
+	req.Header.Set("Idempotency-Key", "queue-closed")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("closed-queue POST = %d, want 503", rec.Code)
+	}
+	if got := metricValue(t, m, "jobs_submitted"); got != 1 {
+		t.Errorf("jobs_submitted = %v after a 503, want 1", got)
+	}
+}
+
+// decodeOneLog reads the first structured event the handler wrote.
+func decodeOneLog(t *testing.T, buf *bytes.Buffer) map[string]any {
+	t.Helper()
+	var entry map[string]any
+	if err := json.NewDecoder(bytes.NewReader(buf.Bytes())).Decode(&entry); err != nil {
+		t.Fatalf("log is not one JSON object: %v (%q)", err, buf.String())
+	}
+	return entry
+}
+
+// metricValue reads one numeric expvar key. The body also contains
+// attempt_duration_ms as an object, so decoding straight into map[string]float64
+// would fail; the raw message keeps keys independent.
+func metricValue(t *testing.T, m *metrics.Metrics, key string) float64 {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("metrics body: %v", err)
+	}
+	var n float64
+	if err := json.Unmarshal(body[key], &n); err != nil {
+		t.Fatalf("metric %s is not numeric: %v", key, err)
+	}
+	return n
 }

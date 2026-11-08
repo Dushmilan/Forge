@@ -16,10 +16,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/Dushmilan/Forge/internal/job"
+	"github.com/Dushmilan/Forge/internal/metrics"
 	"github.com/Dushmilan/Forge/internal/queue"
 	"github.com/Dushmilan/Forge/internal/store"
 )
@@ -29,6 +32,9 @@ Server is the HTTP front end. It holds only the collaborators every
 handler needs: the queue jobs are handed to, the store their records
 live in, the server's lifecycle context, and the canceller V4's DELETE
 route asks to stop a job.
+
+log and m are the V9 operator seam: the edge owns the destination and the
+format, this package only describes events and increments counters.
 */
 type Server struct {
 	q   *queue.Queue
@@ -36,6 +42,8 @@ type Server struct {
 	ctx context.Context
 	c   Canceller
 	res Resources
+	log *slog.Logger
+	m   *metrics.Metrics
 }
 
 /*
@@ -66,20 +74,74 @@ down). It is not a request's context: http.Server.Shutdown waits for
 active requests but never cancels them, so Enqueue needs both signals —
 see createJob.
 */
-func New(ctx context.Context, q *queue.Queue, st *store.Store, c Canceller, res Resources) *Server {
-	return &Server{q: q, st: st, ctx: ctx, c: c, res: res}
+func New(ctx context.Context, q *queue.Queue, st *store.Store, c Canceller, res Resources, log *slog.Logger, m *metrics.Metrics) *Server {
+	return &Server{q: q, st: st, ctx: ctx, c: c, res: res, log: log, m: m}
 }
 
 // Handler returns the routes on a Go 1.22 method+pattern mux: the verb is
 // part of the pattern, so routing mistakes become 405s from the standard
 // library instead of hand-written if-chains. {id} is captured into
 // r.PathValue("id") — no third-party router needed.
+//
+// The mux goes through logRequests: middleware in Go is just an http.Handler
+// wrapping another, which is why the handlers themselves stay unaware of logs.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /jobs/{id}", s.getJob)
 	mux.HandleFunc("POST /jobs", s.createJob)
 	mux.HandleFunc("DELETE /jobs/{id}", s.cancelJob)
-	return mux
+	return s.logRequests(mux)
+}
+
+/*
+statusWriter remembers the status the handler chose. A plain
+http.ResponseWriter forgets it after the fact, so the middleware could not
+tell a 200 from a 500. Write records the implicit 200 that net/http sends
+when a handler writes a body without calling WriteHeader.
+*/
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+/*
+logRequests emits one event per request. The status is read after ServeHTTP
+returns because that is when the handler is done deciding; 4xx is INFO (the
+client asked wrongly) while 5xx is WARN (the server failed), which is the
+distinction an operator pages on.
+*/
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+
+		status := sw.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		level := slog.LevelInfo
+		if status >= http.StatusInternalServerError {
+			level = slog.LevelWarn
+		}
+		s.log.Log(r.Context(), level, "http request",
+			"method", r.Method, "path", r.URL.Path, "status", status,
+			"duration_ms", time.Since(start).Milliseconds())
+	})
 }
 
 // getJob answers with the stored record, or 404 when the sentinel says so.
@@ -288,6 +350,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
+	s.m.JobSubmitted()
 
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(rec)
