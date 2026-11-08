@@ -872,3 +872,30 @@ func TestHandleUnknownResourceFails(t *testing.T) {
 		t.Errorf("Acquire called %d times, want exactly 1", got)
 	}
 }
+
+func TestRunningCountsClaimedJobs(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) {
+		close(started)
+		<-release
+		return executor.Result{}, nil
+	})
+	w, _ := newWorker(t, r, worker.Config{MaxAttempts: 1, Timeout: time.Second})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Handle(context.Background(), store.Record{ID: "j-run", Command: []string{"true"}, Status: job.StatusPending})
+	}()
+
+	<-started
+	if got := w.Running(); got != 1 {
+		t.Errorf("Running() with one attempt in flight = %d, want 1", got)
+	}
+	close(release)
+	<-done
+	if got := w.Running(); got != 0 {
+		t.Errorf("Running() after Handle returned = %d, want 0", got)
+	}
+}

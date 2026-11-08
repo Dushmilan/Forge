@@ -229,6 +229,15 @@ func (w *Worker) Cancel(id string) {
 	}
 }
 
+// Running reports how many records have a claimed execution context. w.mu
+// already guards the running map for Cancel; a gauge reads under the same lock
+// rather than inventing a second source of truth.
+func (w *Worker) Running() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.running)
+}
+
 // finishCancelled records the cancel/timeout cause in the record.
 func (w *Worker) finishCancelled(rec store.Record, cause error) {
 	rec.Status = job.StatusCancelled
