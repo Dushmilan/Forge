@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Dushmilan/Forge/internal/metrics"
 )
@@ -49,9 +50,42 @@ func render(t *testing.T, m *metrics.Metrics) map[string]float64 {
 	if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
 		t.Errorf("Content-Type = %q, want application/json; charset=utf-8", ct)
 	}
-	var got map[string]float64
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("body is not JSON: %v (%s)", err, rec.Body.String())
 	}
+	// render serves the scalar keys (counters and gauges); composite keys such
+	// as attempt_duration_ms are decoded by their own tests.
+	got := make(map[string]float64, len(raw))
+	for k, v := range raw {
+		var f float64
+		if err := json.Unmarshal(v, &f); err == nil {
+			got[k] = f
+		}
+	}
 	return got
+}
+
+func TestMetricsAttemptDurationSummary(t *testing.T) {
+	m := metrics.New()
+	m.ObserveAttempt(10 * time.Millisecond)
+	m.ObserveAttempt(30 * time.Millisecond)
+	m.ObserveAttempt(20 * time.Millisecond)
+
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
+
+	var body struct {
+		Attempt struct {
+			Count int64 `json:"count"`
+			Total int64 `json:"total_ms"`
+			Max   int64 `json:"max_ms"`
+		} `json:"attempt_duration_ms"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body is not JSON: %v", err)
+	}
+	if body.Attempt.Count != 3 || body.Attempt.Total != 60 || body.Attempt.Max != 30 {
+		t.Errorf("attempt_duration_ms = %+v, want count=3 total=60 max=30", body.Attempt)
+	}
 }

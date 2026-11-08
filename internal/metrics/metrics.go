@@ -15,11 +15,20 @@ import (
 	"expvar"
 	"io"
 	"net/http"
+	"sync"
+	"time"
 )
 
 // Metrics is one process's counter set. The zero value is not usable; use New.
 type Metrics struct {
 	vars *expvar.Map
+
+	// The duration summary is three numbers that must move together, so it
+	// cannot ride on separate expvar.Ints. One mutex guards the triple.
+	durMu    sync.Mutex
+	durCount int64
+	durTotal time.Duration
+	durMax   time.Duration
 }
 
 // New returns an independent metrics registry. expvar.NewMap always publishes
@@ -27,7 +36,35 @@ type Metrics struct {
 // publish panics. The zero value plus Init gives the same map without
 // registering it.
 func New() *Metrics {
-	return &Metrics{vars: new(expvar.Map).Init()}
+	m := &Metrics{vars: new(expvar.Map).Init()}
+
+	// expvar.Func is evaluated on every render, so the summary is snapshotted
+	// under durMu at scrape time. This is the composite-value counterpart to a
+	// counter's atomic Add: three fields cannot be read atomically one by one.
+	m.vars.Set("attempt_duration_ms", expvar.Func(m.durationSnapshot))
+	return m
+}
+
+// ObserveAttempt records one attempt's wall-clock duration. method guards the
+// triple that durationSnapshot reads, which also lets -race check the writers.
+func (m *Metrics) ObserveAttempt(d time.Duration) {
+	m.durMu.Lock()
+	defer m.durMu.Unlock()
+	m.durCount++
+	m.durTotal += d
+	if d > m.durMax {
+		m.durMax = d
+	}
+}
+
+func (m *Metrics) durationSnapshot() any {
+	m.durMu.Lock()
+	defer m.durMu.Unlock()
+	return struct {
+		Count int64 `json:"count"`
+		Total int64 `json:"total_ms"`
+		Max   int64 `json:"max_ms"`
+	}{m.durCount, m.durTotal.Milliseconds(), m.durMax.Milliseconds()}
 }
 
 // The counters are expvar.Int values updated with Map.Add, which is
