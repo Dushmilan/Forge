@@ -296,3 +296,49 @@ Template:
   escapee-is-still-alive assertion rather than an accidental green test.
   Confinement (namespaces, cgroups) is a different charter; don't let the
   word "sandbox" quietly promise it.
+
+## V9 — Observability
+
+- **Concept:** A logger is two pieces: the `Logger` you call and the
+  `slog.Handler` that decides format, level, and destination. Build the
+  handler once at the edge — `NewJSONHandler` or `NewTextHandler` with
+  `HandlerOptions.Level` — and every package below only adds fields;
+  `With("job", id)` returns a child logger that carries them without
+  repeating them. The handler is safe for concurrent use, so V3's mutex
+  around an arbitrary `io.Writer` was not moved, it was deleted.
+  `expvar` is a second, older idea: a `Map` of named `expvar.Var`s that
+  renders itself as JSON. A counter is stored state (`Int.Add`); a gauge is
+  a function (`expvar.Func`) evaluated at scrape time, which is why queue
+  depth and running jobs cannot go stale. A `statusWriter` exists because
+  `ServeHTTP` returns nothing: the status is only knowable if you capture
+  `WriteHeader`, with `Write` implying 200 and a handler that writes nothing
+  also implying 200.
+- **What I built:** a per-instance `internal/metrics` package (six counters,
+  a mutex-guarded duration summary rendered as `{count,total_ms,max_ms}`, and
+  scrape-time gauges); `queue.Depth` and `worker.Running` as the gauge
+  sources; `-log-format` and `-log-level` at the command edge; child-logger
+  lifecycle events in the worker (never job output); a request-logging
+  middleware in the API with `jobs_submitted` counting only the 202 path; and
+  an opt-in `-debug-addr` server carrying `/debug/vars` and an explicit pprof
+  handler set. Tests cover replay and 503 not counting, 404/500 levels, a
+  bind failure exiting before any job runs, and the debug routes missing from
+  the job API.
+- **What surprised me:** `expvar.NewMap` calls `Publish`. I picked it
+  precisely to avoid the global registry and still got a duplicate-name panic
+  on the second test server; `new(expvar.Map).Init()` is the per-instance
+  constructor. Second, a missing key and a zero are different JSON — the
+  first scrape had no `jobs_submitted` at all until someone submitted, so the
+  counters are now initialized to zero to keep the shape stable. Third,
+  `slog` made the writer safe: `bytes.Buffer` is still not goroutine-safe,
+  but the JSON handler locks around it, so the old 8-goroutine test passes
+  with no mutex of ours in the path.
+- **Idiom worth remembering:** inject cross-cutting dependencies at the
+  constructor (`worker.New(..., log, met)`) and keep them out of package
+  globals. Wire gauges as closures — `SetGauges(func() int64 { return
+  int64(q.Depth()) }, ...)` — so `metrics` never imports `queue` or `worker`.
+  Pair a second listener with its own shutdown and join; a `Server` nobody
+  shuts down is a goroutine leak that only `-race` on shutdown notices.
+- **Next time:** state the limits with the feature: per-process metrics, no
+  auth or TLS on the debug port, no history. Writing "exposed, not
+  interpreted" down is what keeps V10's profiling work from looking like a
+  V9 omission.

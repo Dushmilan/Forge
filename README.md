@@ -5,8 +5,8 @@ by building it. Each version (V0 → V11) introduces one set of core Go
 concepts: structs and interfaces, then HTTP, channels, `sync`, `context`,
 `container/heap`, `os/exec`, `slog`, pprof, and beyond.
 
-**Status:** V0–V8 are done, tagged `v0`–`v8`. Next up is V9 —
-observability (`slog`, `expvar`, `pprof`, metrics).
+**Status:** V0–V9 are done, tagged `v0`–`v9`. Next up is V10 — load
+testing and profiling (`testing.B`, pprof, escape analysis).
 
 ## Quick start
 
@@ -27,8 +27,13 @@ any other Unix tool. Called with no arguments it prints usage and exits 2.
 go build ./cmd/forge
 ./forge serve -addr :8080 -data ./data -workers 4 \
   -max-attempts 3 -retry-backoff 100ms -job-timeout 30s \
-  -heartbeat-interval 1s -resources gpu=2,db=4
+  -heartbeat-interval 1s -resources gpu=2,db=4 \
+  -log-format text -log-level info -debug-addr 127.0.0.1:9090
 ```
+
+`-debug-addr` is optional and off by default. When set, it serves
+`/debug/vars` (metrics) and `/debug/pprof/` on that address only — never on
+the job API port.
 
 ```sh
 curl -X POST localhost:8080/jobs -d '{"command": ["echo", "hello"]}'   # 202 + pending record
@@ -60,8 +65,10 @@ at-least-once. As of V7 a submission may name a `priority` (`low`, `normal`,
 `high`, `critical`) and the `resources` it needs; the queue serves the highest
 priority first, and a job holds every resource it named for as long as it runs.
 The server refuses a claim it cannot run — an unconfigured resource is a 400,
-not a job that waits forever.
-Every submitted job is persisted to `<data>/jobs.json`.
+not a job that waits forever. As of V9 the server emits structured events
+(`-log-format text|json`, `-log-level`), counts submissions, attempts,
+outcomes, retries and attempt durations, and exposes queue depth and running
+jobs as gauges. Every submitted job is persisted to `<data>/jobs.json`.
 
 Run the tests:
 
@@ -308,6 +315,47 @@ limit: this is a clean room, not a jail. No namespaces, cgroups, or chroot —
 a job can still write anywhere the forge user may write. `Setpgid` and
 negative pids are Unix-only, and V8 says so.
 
+## How it works (V9)
+
+V9 makes the running process explain itself. One logger is built at the
+edge from flags and passed down; one metrics instance is owned by `serve`
+and shared by the API and the worker:
+
+```
+runServe
+  ├─ newLogger(-log-format, -log-level) ──▶ worker (With("job", id))
+  │                                       └▶ api (request middleware)
+  ├─ metrics.New() ──▶ counters / duration / gauges
+  │        └─ /debug/vars  (only on -debug-addr)
+  └─ /debug/pprof/        (only on -debug-addr)
+```
+
+- [`internal/metrics`](internal/metrics) — a per-instance `expvar.Map`, not
+  the global registry: `expvar.Publish` panics if a name is registered twice,
+  and tests start `serve` many times in one process. Counters are stored
+  values updated with `Map.Add`; gauges are `expvar.Func`s evaluated at
+  scrape time, which is how `queue_depth` and `jobs_running` stay current.
+  The duration summary is a mutex-guarded triple behind one key, because
+  `expvar.Int` cannot describe a composite value.
+- [`internal/worker`](internal/worker) — a `With("job", id)` child logger
+  reports started/succeeded/retrying/failed/cancelled with attempt and
+  duration fields. Job stdout/stderr never reaches a log. The V3 mutex around
+  `stderr` is gone: a `slog.Handler` is safe for concurrent use and serializes
+  its own writes.
+- [`internal/api`](internal/api) — a request-logging middleware wraps the mux.
+  `statusWriter` records the first `WriteHeader` (and infers 200 from `Write`),
+  so a 500 logs at `WARN` and everything else at `INFO`. `jobs_submitted`
+  counts only the 202 path: replays and 503s return before the increment.
+- [`cmd/forge`](cmd/forge) — `-log-format`/`-log-level`, and an opt-in
+  `-debug-addr`. The debug server is a second `http.Server` with an explicit
+  pprof handler set; it is bound before the worker pool starts and shut down
+  with the API. A bind failure exits before any job runs.
+
+Honest limits: metrics are per-process and disappear on restart, the debug
+listener has no authentication or TLS (bind it to localhost or a trusted
+network), and pprof is exposed, not interpreted — profiling-driven work is
+V10.
+
 ## The ladder
 
 | Ver | Theme                          | Go concepts introduced                          | Status |
@@ -321,7 +369,7 @@ negative pids are Unix-only, and V8 says so.
 | V6  | Idempotency                    | maps, keys, dedupe, atomicity                    | ✅     |
 | V7  | Priority/resource scheduling   | `container/heap`, semaphores, interfaces         | ✅     |
 | V8  | Sandboxed execution            | `os/exec`, processes, signals, filesystem        | ✅     |
-| V9  | Observability                  | `slog`, `expvar`, `pprof`, metrics               | ⏳     |
+| V9  | Observability                  | `slog`, `expvar`, `pprof`, metrics               | ✅     |
 | V10 | Load testing + profiling       | `testing.B`, pprof, escape analysis              | ⏳     |
 | V11 | Horizontal scaling             | distributed state, coordination                  | ⏳     |
 
@@ -343,6 +391,7 @@ Forge/
 │   ├── worker/            # retries, backoff, timeouts, cancellation (V4)
 │   ├── recovery/          # startup reconciliation of orphaned records (V5)
 │   ├── resource/          # named capacity as counting semaphores (V7)
+│   ├── metrics/           # counters, gauges, duration summary (V9)
 │   └── api/               # HTTP handlers (V1, async since V2)
 └── docs/
     ├── LEARNING.md        # one entry per version: what Go concept clicked
