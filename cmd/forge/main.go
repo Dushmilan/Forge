@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strconv"
@@ -105,6 +106,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	resources := fs.String("resources", "", "resource capacities, e.g. gpu=2,db=4")
 	logFormat := fs.String("log-format", "text", "log format: text or json")
 	logLevel := fs.String("log-level", "info", "log level: debug, info, warn, error")
+	debugAddr := fs.String("debug-addr", "", "address for /debug/vars and /debug/pprof (empty disables)")
 	if err := fs.Parse(args); err != nil {
 		return 2 // flag misuse is a usage error, like no-args in run
 	}
@@ -158,6 +160,16 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Heartbeat:   *heartbeatInterval,
 	}, pool, log, met)
 	/*
+		Gauges are functions, not stored values: each scrape asks "how many
+		now?", which is why SetGauges takes closures rather than numbers.
+		The int → int64 conversions keep the metrics package free of imports
+		from queue and worker.
+	*/
+	met.SetGauges(
+		func() int64 { return int64(q.Depth()) },
+		func() int64 { return int64(w.Running()) },
+	)
+	/*
 		Recover before any worker exists: the repair must be the only writer
 		while it runs, and the queue must never see a half-repaired record.
 		Binding the listener comes next, before the pool: a serve that cannot
@@ -185,6 +197,37 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 1
 	}
 	/*
+		The debug surface is a separate trust boundary with its own listener
+		and its own http.Server. It binds here, before any worker starts, so
+		a port collision is a clean startup failure instead of a running
+		system that silently lost its metrics. It is never added to the API
+		mux: submission traffic must not reach pprof.
+	*/
+	var adminSrv *http.Server
+	var adminLn net.Listener
+	if *debugAddr != "" {
+		adminLn, err = net.Listen("tcp", *debugAddr)
+		if err != nil {
+			log.Error("debug listen failed", "error", err)
+			_ = ln.Close() // the API listener is already open; do not leak it
+			return 1
+		}
+		adminMux := http.NewServeMux()
+		adminMux.Handle("/debug/vars", met.Handler())
+		/*
+			pprof is a handler set, not a magic endpoint. Importing
+			net/http/pprof also registers these on http.DefaultServeMux as a
+			side effect; this process never serves that global mux, so the
+			handlers are wired explicitly here.
+		*/
+		adminMux.HandleFunc("/debug/pprof/", pprof.Index)
+		adminMux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		adminMux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		adminMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		adminMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		adminSrv = &http.Server{Handler: adminMux}
+	}
+	/*
 		One context governs server AND worker pool: the same signal that
 		stops accepting requests also stops every worker loop. Queue.Run
 		waits on its internal WaitGroup until all in-flight jobs finish, so
@@ -204,6 +247,27 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 	fmt.Fprintf(stdout, "listening on %s\n", ln.Addr())
+	if adminLn != nil {
+		fmt.Fprintf(stdout, "debug listening on %s\n", adminLn.Addr())
+	}
+
+	/*
+		Two servers, two Serve loops, one lifecycle: each gets a Shutdown and
+		a join on the same ctx.Done path below. adminDone is closed even when
+		the debug listener is disabled, so shutdown has a single shape.
+	*/
+	adminDone := make(chan struct{})
+	if adminSrv != nil {
+		go func() {
+			defer close(adminDone)
+			if err := adminSrv.Serve(adminLn); err != nil &&
+				!errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				log.Error("debug serve failed", "error", err)
+			}
+		}()
+	} else {
+		close(adminDone)
+	}
 
 	// Serve in a goroutine; the main goroutine selects between the two
 	// outcomes. This goroutine exists to bridge ctx → Shutdown, not to run
@@ -218,6 +282,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		// forever.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if adminSrv != nil {
+			_ = adminSrv.Shutdown(shutdownCtx)
+		}
+		<-adminDone
 		_ = srv.Shutdown(shutdownCtx)
 		// Belt and braces: if Shutdown raced ahead of Serve registering the
 		// listener, closing it ourselves still guarantees Serve returns.
@@ -244,6 +312,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		<-workerDone
 		return 0
 	case err := <-serveErr:
+		if adminSrv != nil {
+			_ = adminSrv.Close()
+		}
+		<-adminDone
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			log.Error("serve failed", "error", err)
 			return 1

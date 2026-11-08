@@ -1133,3 +1133,105 @@ func TestRunServeLogsValidationErrorAsJSON(t *testing.T) {
 		t.Errorf("stderr = %q, want one JSON object", stderr.String())
 	}
 }
+
+// readAddr waits for one startup line and returns the address it announces.
+// Receiving from out.ch is synchronization: no sleep and no polling.
+func readAddr(t *testing.T, out *lineWriter, prefix string) string {
+	t.Helper()
+	select {
+	case line := <-out.ch:
+		addr := strings.TrimPrefix(line, prefix)
+		if addr == line {
+			t.Fatalf("startup line = %q, want prefix %q", line, prefix)
+		}
+		return addr
+	case <-time.After(10 * time.Second):
+		t.Fatalf("runServe never printed %q", prefix)
+		return ""
+	}
+}
+
+// TestRunServeDebugListenerServesMetricsAndPprof pins the opt-in debug surface:
+// its own listener, the same metrics instance the worker uses, pprof, and the
+// guarantee that none of it leaks onto the job API's address.
+func TestRunServeDebugListenerServesMetricsAndPprof(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	out := newLineWriter()
+	code := make(chan int, 1)
+	go func() {
+		code <- runServe(ctx, []string{
+			"-addr", "127.0.0.1:0", "-debug-addr", "127.0.0.1:0", "-data", t.TempDir(),
+		}, out, io.Discard)
+	}()
+
+	apiAddr := readAddr(t, out, "listening on ")
+	debugAddr := readAddr(t, out, "debug listening on ")
+
+	resp, err := http.Get("http://" + debugAddr + "/debug/vars")
+	if err != nil {
+		t.Fatalf("GET /debug/vars: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("/debug/vars status = %d, want 200", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	for _, key := range []string{`"jobs_submitted"`, `"queue_depth"`, `"jobs_running"`} {
+		if !strings.Contains(string(body), key) {
+			t.Errorf("/debug/vars missing %s: %s", key, body)
+		}
+	}
+
+	presp, err := http.Get("http://" + debugAddr + "/debug/pprof/")
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/: %v", err)
+	}
+	presp.Body.Close()
+	if presp.StatusCode != http.StatusOK {
+		t.Errorf("/debug/pprof/ status = %d, want 200", presp.StatusCode)
+	}
+
+	// The job API must not carry the debug surface.
+	aresp, err := http.Get("http://" + apiAddr + "/debug/vars")
+	if err != nil {
+		t.Fatalf("GET API /debug/vars: %v", err)
+	}
+	aresp.Body.Close()
+	if aresp.StatusCode != http.StatusNotFound {
+		t.Errorf("API /debug/vars = %d, want 404", aresp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case c := <-code:
+		if c != 0 {
+			t.Errorf("runServe() = %d, want 0", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runServe did not shut down")
+	}
+}
+
+// TestRunServeDebugBindFailureExitsBeforeServing pins the ordering rule: the
+// debug listener is bound before the pool starts, so a busy debug address is a
+// clean startup failure — no workers, no announced API listener.
+func TestRunServeDebugBindFailureExitsBeforeServing(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := runServe(context.Background(), []string{
+		"-addr", "127.0.0.1:0", "-debug-addr", blocker.Addr().String(), "-data", t.TempDir(),
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Errorf("runServe with busy debug addr = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want no listener announced", stdout.String())
+	}
+}

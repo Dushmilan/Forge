@@ -38,6 +38,18 @@ type Metrics struct {
 func New() *Metrics {
 	m := &Metrics{vars: new(expvar.Map).Init()}
 
+	/*
+		Counters are created at zero, not lazily on first Add. expvar only
+		renders keys that exist, and a metric missing from the first scrape
+		reads as "no such metric" rather than "no traffic yet".
+	*/
+	for _, key := range []string{
+		"jobs_submitted", "attempts_started", "jobs_succeeded",
+		"jobs_failed", "jobs_cancelled", "retries",
+	} {
+		m.vars.Add(key, 0)
+	}
+
 	// expvar.Func is evaluated on every render, so the summary is snapshotted
 	// under durMu at scrape time. This is the composite-value counterpart to a
 	// counter's atomic Add: three fields cannot be read atomically one by one.
