@@ -21,6 +21,7 @@ import (
 	"github.com/Dushmilan/Forge/internal/api"
 	"github.com/Dushmilan/Forge/internal/executor"
 	"github.com/Dushmilan/Forge/internal/job"
+	"github.com/Dushmilan/Forge/internal/metrics"
 	"github.com/Dushmilan/Forge/internal/queue"
 	"github.com/Dushmilan/Forge/internal/recovery"
 	"github.com/Dushmilan/Forge/internal/resource"
@@ -148,13 +149,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var e executor.Executor
 	st := store.New(*data)
 	q := queue.New()
+	met := metrics.New()
 	pool := resource.New(caps)
 	w := worker.New(st, e, worker.Config{
 		MaxAttempts: *maxAttempts,
 		Backoff:     *retryBackoff,
 		Timeout:     *jobTimeout,
 		Heartbeat:   *heartbeatInterval,
-	}, pool, log)
+	}, pool, log, met)
 	/*
 		Recover before any worker exists: the repair must be the only writer
 		while it runs, and the queue must never see a half-repaired record.

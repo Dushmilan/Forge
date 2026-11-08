@@ -17,6 +17,7 @@ import (
 
 	"github.com/Dushmilan/Forge/internal/executor"
 	"github.com/Dushmilan/Forge/internal/job"
+	"github.com/Dushmilan/Forge/internal/metrics"
 	"github.com/Dushmilan/Forge/internal/store"
 )
 
@@ -58,6 +59,10 @@ type Worker struct {
 	*/
 	log *slog.Logger
 
+	// m is the process-wide counter set. It is safe for concurrent use
+	// internally, so N workers need no extra locking around it.
+	m *metrics.Metrics
+
 	/*
 		mu guards the two maps that make cancellation reach a specific
 		record: running holds a live attempt's CancelFunc; cancelled holds
@@ -71,14 +76,15 @@ type Worker struct {
 // New wires a Worker. cfg is expected to be valid (runServe validates flags
 // before constructing it); tests construct explicit configs. acq must not be
 // nil: a worker always goes through the gate, even when nothing is configured.
-// log must not be nil; pass slog.DiscardHandler's logger to silence a Worker.
-func New(st *store.Store, exec executor.Runner, cfg Config, acq Acquirer, log *slog.Logger) *Worker {
+// log and m must not be nil; tests pass no-op implementations.
+func New(st *store.Store, exec executor.Runner, cfg Config, acq Acquirer, log *slog.Logger, m *metrics.Metrics) *Worker {
 	return &Worker{
 		st:        st,
 		exec:      exec,
 		cfg:       cfg,
 		acq:       acq,
 		log:       log,
+		m:         m,
 		running:   make(map[string]context.CancelFunc),
 		cancelled: make(map[string]struct{}),
 	}
@@ -97,6 +103,7 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 
 	execCtx, release, ok := w.claim(ctx, rec.ID)
 	if !ok {
+		w.m.JobCancelled()
 		rec.Status = job.StatusCancelled
 		rec.Err = "job cancelled before it started"
 		if w.save(rec) {
@@ -113,6 +120,7 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 		in recovery or a stale queue entry; fail it rather than run it.
 	*/
 	if rec.Attempts >= w.cfg.MaxAttempts {
+		w.m.JobFailed()
 		rec.Status = job.StatusFailed
 		rec.Err = fmt.Sprintf("job exhausted %d attempt(s)", w.cfg.MaxAttempts)
 		if w.save(rec) {
@@ -140,6 +148,7 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 			w.finishCancelled(log, rec, cerr)
 			return
 		}
+		w.m.JobFailed()
 		rec.Status = job.StatusFailed
 		rec.Err = err.Error()
 		if w.save(rec) {
@@ -156,6 +165,7 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 			return
 		}
 
+		w.m.AttemptStarted()
 		log.Info("job started", "attempt", attempt)
 
 		start := time.Now()
@@ -163,8 +173,10 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 		res, err := w.exec.Run(execCtx, job.Job{ID: rec.ID, Command: rec.Command})
 		stopHeartbeat() // join before the outcome save: no tick may follow the final status
 		duration := time.Since(start)
+		w.m.ObserveAttempt(duration)
 		rec.Result = res
 		if err == nil {
+			w.m.JobSucceeded()
 			rec.Status = job.StatusSucceeded
 			rec.Err = ""
 			if w.save(rec) {
@@ -186,6 +198,7 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 
 		rec.Err = err.Error()
 		if attempt == w.cfg.MaxAttempts {
+			w.m.JobFailed()
 			rec.Status = job.StatusFailed
 			if w.save(rec) {
 				log.Warn("job failed", "attempts", attempt, "error", err)
@@ -196,12 +209,14 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 		// Compute the delay once: the log line must name the wait that
 		// actually happens, not a second evaluation of the same policy.
 		delay := backoffFor(w.cfg.Backoff, attempt)
+		w.m.Retry()
 		log.Info("job retrying", "attempt", attempt,
 			"delay_ms", delay.Milliseconds(), "error", err)
 		if !w.wait(ctx, execCtx, delay) {
 			if cerr := execCtx.Err(); cerr != nil {
 				w.finishCancelled(log, rec, cerr)
 			} else {
+				w.m.JobFailed()
 				rec.Status = job.StatusFailed
 				if w.save(rec) {
 					log.Warn("job failed", "attempts", attempt, "error", err)
@@ -271,6 +286,7 @@ func (w *Worker) Running() int {
 // finishCancelled records the cancel/timeout cause in the record. The caller's
 // child logger already carries the job id; the cause picks the severity.
 func (w *Worker) finishCancelled(log *slog.Logger, rec store.Record, cause error) {
+	w.m.JobCancelled()
 	rec.Status = job.StatusCancelled
 	timedOut := errors.Is(cause, context.DeadlineExceeded)
 	if timedOut {

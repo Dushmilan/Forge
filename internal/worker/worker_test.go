@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/Dushmilan/Forge/internal/executor"
 	"github.com/Dushmilan/Forge/internal/job"
+	"github.com/Dushmilan/Forge/internal/metrics"
 	"github.com/Dushmilan/Forge/internal/store"
 	"github.com/Dushmilan/Forge/internal/worker"
 )
@@ -31,7 +34,7 @@ func (f runnerFunc) Run(ctx context.Context, j job.Job) (executor.Result, error)
 func newWorker(t *testing.T, r executor.Runner, cfg worker.Config) (*worker.Worker, *store.Store) {
 	t.Helper()
 	st := store.New(t.TempDir())
-	return worker.New(st, r, cfg, noAcquire{}, discardLogger()), st
+	return worker.New(st, r, cfg, noAcquire{}, discardLogger(), metrics.New()), st
 }
 
 /*
@@ -47,7 +50,7 @@ func (noAcquire) Acquire(context.Context, []string) (func(), error) { return fun
 func newWorkerWith(t *testing.T, r executor.Runner, cfg worker.Config, acq worker.Acquirer) (*worker.Worker, *store.Store) {
 	t.Helper()
 	st := store.New(t.TempDir())
-	return worker.New(st, r, cfg, acq, discardLogger()), st
+	return worker.New(st, r, cfg, acq, discardLogger(), metrics.New()), st
 }
 
 func mustGet(t *testing.T, st *store.Store, id string) store.Record {
@@ -188,7 +191,7 @@ func TestHandleSaveFailureIsLogged(t *testing.T) {
 	})
 	var logs bytes.Buffer
 	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second},
-		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)))
+		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)), metrics.New())
 
 	w.Handle(context.Background(), store.Record{ID: "j5", Command: []string{"true"}, Status: job.StatusPending})
 
@@ -218,7 +221,7 @@ func TestHandleConcurrentSaveFailuresRaceFree(t *testing.T) {
 	r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) { return executor.Result{}, nil })
 	var logs bytes.Buffer
 	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second},
-		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)))
+		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)), metrics.New())
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -623,7 +626,7 @@ func TestHandleSurvivesHeartbeatWriteFailure(t *testing.T) {
 	})
 	var logs bytes.Buffer
 	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second, Heartbeat: time.Millisecond},
-		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)))
+		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)), metrics.New())
 
 	w.Handle(context.Background(), store.Record{ID: "j-hbfail", Command: []string{"true"}, Status: job.StatusPending})
 
@@ -946,7 +949,7 @@ func TestHandleLogsLifecycleWithoutJobOutput(t *testing.T) {
 		return executor.Result{Stdout: "SECRET-OUTPUT", ExitCode: 0}, nil
 	})
 	st := store.New(t.TempDir())
-	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second}, noAcquire{}, log)
+	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second}, noAcquire{}, log, metrics.New())
 
 	w.Handle(context.Background(),
 		store.Record{ID: "j-log", Command: []string{"true"}, Status: job.StatusPending})
@@ -975,4 +978,128 @@ func TestHandleLogsLifecycleWithoutJobOutput(t *testing.T) {
 	if strings.Contains(buf.String(), "SECRET-OUTPUT") {
 		t.Errorf("job stdout leaked into logs: %q", buf.String())
 	}
+}
+
+/*
+TestHandleRecordsLifecycleMetrics pins the counter contract: counters track
+attempts, not records, so a retried job shows two starts and one retry. A 503
+or a cancelled record must never look like a failure — the operator uses
+these numbers to tell "broken" from "asked to stop".
+*/
+func TestHandleRecordsLifecycleMetrics(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		m := metrics.New()
+		st := store.New(t.TempDir())
+		r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) {
+			return executor.Result{}, nil
+		})
+		w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second},
+			noAcquire{}, discardLogger(), m)
+		w.Handle(context.Background(), store.Record{ID: "j-ok", Command: []string{"true"}, Status: job.StatusPending})
+
+		if got := metricValue(t, m, "attempts_started"); got != 1 {
+			t.Errorf("attempts_started = %v, want 1", got)
+		}
+		if got := metricValue(t, m, "jobs_succeeded"); got != 1 {
+			t.Errorf("jobs_succeeded = %v, want 1", got)
+		}
+	})
+
+	t.Run("terminal failure", func(t *testing.T) {
+		m := metrics.New()
+		st := store.New(t.TempDir())
+		r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) {
+			return executor.Result{}, errors.New("boom")
+		})
+		w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second},
+			noAcquire{}, discardLogger(), m)
+		w.Handle(context.Background(), store.Record{ID: "j-bad", Command: []string{"false"}, Status: job.StatusPending})
+
+		if got := metricValue(t, m, "attempts_started"); got != 1 {
+			t.Errorf("attempts_started = %v, want 1", got)
+		}
+		if got := metricValue(t, m, "jobs_failed"); got != 1 {
+			t.Errorf("jobs_failed = %v, want 1", got)
+		}
+		if got := metricValue(t, m, "jobs_cancelled"); got != 0 {
+			t.Errorf("jobs_cancelled = %v, want 0", got)
+		}
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		m := metrics.New()
+		st := store.New(t.TempDir())
+		started := make(chan struct{})
+		r := runnerFunc(func(ctx context.Context, _ job.Job) (executor.Result, error) {
+			close(started)
+			<-ctx.Done()
+			return executor.Result{}, ctx.Err()
+		})
+		w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Minute},
+			noAcquire{}, discardLogger(), m)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.Handle(context.Background(), store.Record{ID: "j-stop", Command: []string{"sleep", "60"}, Status: job.StatusPending})
+		}()
+		<-started
+		w.Cancel("j-stop")
+		waitDone(t, done)
+
+		if got := metricValue(t, m, "jobs_cancelled"); got != 1 {
+			t.Errorf("jobs_cancelled = %v, want 1", got)
+		}
+		if got := metricValue(t, m, "jobs_failed"); got != 0 {
+			t.Errorf("jobs_failed = %v, want 0", got)
+		}
+	})
+
+	t.Run("retry then success", func(t *testing.T) {
+		m := metrics.New()
+		st := store.New(t.TempDir())
+		var calls int
+		r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) {
+			calls++
+			if calls == 1 {
+				return executor.Result{}, errors.New("transient")
+			}
+			return executor.Result{}, nil
+		})
+		w := worker.New(st, r, worker.Config{MaxAttempts: 2, Backoff: time.Millisecond, Timeout: time.Second},
+			noAcquire{}, discardLogger(), m)
+		w.Handle(context.Background(), store.Record{ID: "j-retry", Command: []string{"true"}, Status: job.StatusPending})
+
+		if got := metricValue(t, m, "attempts_started"); got != 2 {
+			t.Errorf("attempts_started = %v, want 2", got)
+		}
+		if got := metricValue(t, m, "retries"); got != 1 {
+			t.Errorf("retries = %v, want 1", got)
+		}
+		if got := metricValue(t, m, "jobs_succeeded"); got != 1 {
+			t.Errorf("jobs_succeeded = %v, want 1", got)
+		}
+	})
+}
+
+// metricValue reads one number through the same handler operators scrape.
+// The body also carries attempt_duration_ms, a JSON object, so decoding into
+// map[string]float64 would fail; only the requested key is unmarshalled.
+func metricValue(t *testing.T, m *metrics.Metrics, key string) float64 {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("metrics body: %v", err)
+	}
+	raw, ok := body[key]
+	if !ok {
+		return 0
+	}
+	var v float64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("metric %s is not a number: %v", key, err)
+	}
+	return v
 }
