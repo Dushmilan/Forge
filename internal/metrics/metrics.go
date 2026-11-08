@@ -83,6 +83,15 @@ func (m *Metrics) JobCancelled() { m.vars.Add("jobs_cancelled", 1) }
 
 func (m *Metrics) Retry() { m.vars.Add("retries", 1) }
 
+// SetGauges registers values that describe the present, not a total. A counter
+// is stored state (Add); a gauge is a function evaluated at scrape time, which
+// is why the caller can hand over queue.Depth and worker.Running directly
+// without this package importing either one.
+func (m *Metrics) SetGauges(queueDepth, running func() int64) {
+	m.vars.Set("queue_depth", expvar.Func(func() any { return queueDepth() }))
+	m.vars.Set("jobs_running", expvar.Func(func() any { return running() }))
+}
+
 // Handler serves the map in the same JSON shape expvar's default /debug/vars
 // uses, so a client cannot tell which mux produced it. expvar.Map.String locks
 // internally, which is what makes a scrape safe while workers are updating.

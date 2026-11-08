@@ -89,3 +89,20 @@ func TestMetricsAttemptDurationSummary(t *testing.T) {
 		t.Errorf("attempt_duration_ms = %+v, want count=3 total=60 max=30", body.Attempt)
 	}
 }
+
+func TestMetricsGaugesAreReadAtScrapeTime(t *testing.T) {
+	depth, running := int64(3), int64(2)
+	m := metrics.New()
+	m.SetGauges(func() int64 { return depth }, func() int64 { return running })
+
+	first := render(t, m)
+	if first["queue_depth"] != 3 || first["jobs_running"] != 2 {
+		t.Fatalf("gauges = (%v,%v), want (3,2)", first["queue_depth"], first["jobs_running"])
+	}
+
+	depth, running = 0, 1
+	second := render(t, m)
+	if second["queue_depth"] != 0 || second["jobs_running"] != 1 {
+		t.Errorf("gauges after change = (%v,%v), want (0,1)", second["queue_depth"], second["jobs_running"])
+	}
+}
