@@ -566,3 +566,40 @@ func TestPushWakesEveryIdleWorker(t *testing.T) {
 	}
 	close(gate)
 }
+
+func TestDepthReportsPendingRecords(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	q := queue.New()
+	for i := 0; i < 3; i++ {
+		if err := q.Enqueue(ctx, store.Record{ID: "j" + strconv.Itoa(i), Command: []string{"true"}}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+	}
+	if got := q.Depth(); got != 3 {
+		t.Fatalf("Depth() = %d, want 3", got)
+	}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		q.Run(ctx, 1, func(context.Context, store.Record) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		})
+		close(done)
+	}()
+
+	<-started // the pop that took the first record already happened
+	if got := q.Depth(); got != 2 {
+		t.Errorf("Depth() while one record runs = %d, want 2", got)
+	}
+	close(release)
+	cancel()
+	<-done
+}

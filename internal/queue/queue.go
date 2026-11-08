@@ -101,6 +101,15 @@ func (q *Queue) Enqueue(ctx context.Context, rec store.Record) error {
 	return nil
 }
 
+// Depth reports how many records are pending. The lock is the queue's own:
+// len(pending) is only stable while q.mu is held, and a gauge may be scraped
+// while workers are popping.
+func (q *Queue) Depth() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.pending)
+}
+
 // pushLocked stamps rec with the next sequence number and inserts it. The
 // caller holds q.mu; the suffix says so.
 func (q *Queue) pushLocked(rec store.Record) {
