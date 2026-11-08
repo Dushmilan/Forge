@@ -3,9 +3,11 @@ package worker_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +31,7 @@ func (f runnerFunc) Run(ctx context.Context, j job.Job) (executor.Result, error)
 func newWorker(t *testing.T, r executor.Runner, cfg worker.Config) (*worker.Worker, *store.Store) {
 	t.Helper()
 	st := store.New(t.TempDir())
-	return worker.New(st, r, cfg, noAcquire{}, io.Discard), st
+	return worker.New(st, r, cfg, noAcquire{}, discardLogger()), st
 }
 
 /*
@@ -45,7 +47,7 @@ func (noAcquire) Acquire(context.Context, []string) (func(), error) { return fun
 func newWorkerWith(t *testing.T, r executor.Runner, cfg worker.Config, acq worker.Acquirer) (*worker.Worker, *store.Store) {
 	t.Helper()
 	st := store.New(t.TempDir())
-	return worker.New(st, r, cfg, acq, io.Discard), st
+	return worker.New(st, r, cfg, acq, discardLogger()), st
 }
 
 func mustGet(t *testing.T, st *store.Store, id string) store.Record {
@@ -173,7 +175,7 @@ TestHandleSaveFailureGoesToStderr pins that a worker with nowhere to answer
 still does not swallow a storage failure, and never runs the job when the
 running-save failed.
 */
-func TestHandleSaveFailureGoesToStderr(t *testing.T) {
+func TestHandleSaveFailureIsLogged(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -184,13 +186,16 @@ func TestHandleSaveFailureGoesToStderr(t *testing.T) {
 		called = true
 		return executor.Result{}, nil
 	})
-	var stderr bytes.Buffer
-	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second}, noAcquire{}, &stderr)
+	var logs bytes.Buffer
+	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second},
+		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)))
 
 	w.Handle(context.Background(), store.Record{ID: "j5", Command: []string{"true"}, Status: job.StatusPending})
 
-	if !strings.Contains(stderr.String(), "j5") {
-		t.Errorf("stderr = %q, want it to name the job", stderr.String())
+	for _, want := range []string{`"job":"j5"`, `"level":"ERROR"`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs = %q, want %q", logs.String(), want)
+		}
 	}
 	if called {
 		t.Error("runner ran even though marking the job running failed")
@@ -200,7 +205,9 @@ func TestHandleSaveFailureGoesToStderr(t *testing.T) {
 /*
 TestHandleConcurrentSaveFailuresRaceFree keeps V3's race guarantee after the
 handler moved package: N goroutines sharing one Worker must not race on an
-arbitrary io.Writer (bytes.Buffer is not goroutine-safe).
+arbitrary io.Writer (bytes.Buffer is not goroutine-safe). The handler is the
+guarantee now — slog.Handler is documented as safe for concurrent use — so the
+old errMu is retired rather than moved.
 */
 func TestHandleConcurrentSaveFailuresRaceFree(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
@@ -209,8 +216,9 @@ func TestHandleConcurrentSaveFailuresRaceFree(t *testing.T) {
 	}
 	st := store.New(filepath.Join(blocker, "data"))
 	r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) { return executor.Result{}, nil })
-	var stderr bytes.Buffer
-	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second}, noAcquire{}, &stderr)
+	var logs bytes.Buffer
+	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second},
+		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)))
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -225,8 +233,8 @@ func TestHandleConcurrentSaveFailuresRaceFree(t *testing.T) {
 
 	for i := 0; i < 8; i++ {
 		want := fmt.Sprintf("j-%d", i)
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr missing %q; got %q", want, stderr.String())
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs missing %q; got %q", want, logs.String())
 		}
 	}
 }
@@ -613,13 +621,14 @@ func TestHandleSurvivesHeartbeatWriteFailure(t *testing.T) {
 	r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) {
 		return executor.Result{}, nil
 	})
-	var stderr bytes.Buffer
-	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second, Heartbeat: time.Millisecond}, noAcquire{}, &stderr)
+	var logs bytes.Buffer
+	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second, Heartbeat: time.Millisecond},
+		noAcquire{}, slog.New(slog.NewJSONHandler(&logs, nil)))
 
 	w.Handle(context.Background(), store.Record{ID: "j-hbfail", Command: []string{"true"}, Status: job.StatusPending})
 
-	if !strings.Contains(stderr.String(), "j-hbfail") {
-		t.Errorf("stderr = %q, want the heartbeat failure reported", stderr.String())
+	if !strings.Contains(logs.String(), `"job":"j-hbfail"`) {
+		t.Errorf("logs = %q, want the heartbeat failure reported", logs.String())
 	}
 }
 
@@ -897,5 +906,73 @@ func TestRunningCountsClaimedJobs(t *testing.T) {
 	<-done
 	if got := w.Running(); got != 0 {
 		t.Errorf("Running() after Handle returned = %d, want 0", got)
+	}
+}
+
+// discardLogger is the test-only sink: a real handler with a writer that
+// accepts everything, which is cheaper than plumbing nil through the Worker.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// decodeLogs parses one JSON object per line.
+func decodeLogs(t *testing.T, buf *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	dec := json.NewDecoder(bytes.NewReader(buf.Bytes()))
+	for {
+		var m map[string]any
+		if err := dec.Decode(&m); err != nil {
+			break
+		}
+		out = append(out, m)
+	}
+	if out == nil {
+		t.Fatalf("no log lines in %q", buf.String())
+	}
+	return out
+}
+
+/*
+TestHandleLogsLifecycleWithoutJobOutput pins the event contract: start and
+success are one line each, carrying the job and attempt, and the payload the
+job produced never becomes a field. Logs are operational metadata; stdout and
+stderr belong to the job's own consumer.
+*/
+func TestHandleLogsLifecycleWithoutJobOutput(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	r := runnerFunc(func(context.Context, job.Job) (executor.Result, error) {
+		return executor.Result{Stdout: "SECRET-OUTPUT", ExitCode: 0}, nil
+	})
+	st := store.New(t.TempDir())
+	w := worker.New(st, r, worker.Config{MaxAttempts: 1, Timeout: time.Second}, noAcquire{}, log)
+
+	w.Handle(context.Background(),
+		store.Record{ID: "j-log", Command: []string{"true"}, Status: job.StatusPending})
+
+	var started, succeeded bool
+	for _, line := range decodeLogs(t, &buf) {
+		if line["job"] != "j-log" {
+			t.Errorf("log line missing job=j-log: %v", line)
+		}
+		switch line["msg"] {
+		case "job started":
+			started = true
+			if line["attempt"] != float64(1) {
+				t.Errorf("started attempt = %v, want 1", line["attempt"])
+			}
+		case "job succeeded":
+			succeeded = true
+			if _, ok := line["duration_ms"]; !ok {
+				t.Errorf("success line has no duration_ms: %v", line)
+			}
+		}
+	}
+	if !started || !succeeded {
+		t.Errorf("started=%v succeeded=%v, want both events", started, succeeded)
+	}
+	if strings.Contains(buf.String(), "SECRET-OUTPUT") {
+		t.Errorf("job stdout leaked into logs: %q", buf.String())
 	}
 }

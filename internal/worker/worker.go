@@ -10,7 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"math"
 	"sync"
 	"time"
@@ -47,13 +47,16 @@ type Acquirer interface {
 // Worker is safe for concurrent use by N queue workers. Every shared field
 // below is either immutable after New or guarded by a mutex.
 type Worker struct {
-	st     *store.Store
-	exec   executor.Runner
-	cfg    Config
-	acq    Acquirer
-	stderr io.Writer
-
-	errMu sync.Mutex // serializes stderr writes from concurrent workers
+	st   *store.Store
+	exec executor.Runner
+	cfg  Config
+	acq  Acquirer
+	/*
+		A *slog.Logger carries a handler that is safe for concurrent use, so
+		the V3 mutex around a shared io.Writer is retired rather than moved:
+		the handler now owns serialization.
+	*/
+	log *slog.Logger
 
 	/*
 		mu guards the two maps that make cancellation reach a specific
@@ -68,13 +71,14 @@ type Worker struct {
 // New wires a Worker. cfg is expected to be valid (runServe validates flags
 // before constructing it); tests construct explicit configs. acq must not be
 // nil: a worker always goes through the gate, even when nothing is configured.
-func New(st *store.Store, exec executor.Runner, cfg Config, acq Acquirer, stderr io.Writer) *Worker {
+// log must not be nil; pass slog.DiscardHandler's logger to silence a Worker.
+func New(st *store.Store, exec executor.Runner, cfg Config, acq Acquirer, log *slog.Logger) *Worker {
 	return &Worker{
 		st:        st,
 		exec:      exec,
 		cfg:       cfg,
 		acq:       acq,
-		stderr:    stderr,
+		log:       log,
 		running:   make(map[string]context.CancelFunc),
 		cancelled: make(map[string]struct{}),
 	}
@@ -87,11 +91,17 @@ attempts, never handed to the executor — V3's shutdown contract says a
 running job finishes.
 */
 func (w *Worker) Handle(ctx context.Context, rec store.Record) {
+	// With returns a child logger: every event below carries the job id
+	// without repeating the field at each call site.
+	log := w.log.With("job", rec.ID)
+
 	execCtx, release, ok := w.claim(ctx, rec.ID)
 	if !ok {
 		rec.Status = job.StatusCancelled
 		rec.Err = "job cancelled before it started"
-		w.save(rec)
+		if w.save(rec) {
+			log.Info("job cancelled before start")
+		}
 		return
 	}
 	defer release() // unregister only after the final save: Cancel must see the entry until then
@@ -105,7 +115,9 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 	if rec.Attempts >= w.cfg.MaxAttempts {
 		rec.Status = job.StatusFailed
 		rec.Err = fmt.Sprintf("job exhausted %d attempt(s)", w.cfg.MaxAttempts)
-		w.save(rec)
+		if w.save(rec) {
+			log.Warn("job failed: attempts exhausted", "attempts", rec.Attempts)
+		}
 		return
 	}
 
@@ -125,12 +137,14 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 			configure) cannot be fixed by retrying, so it is terminal.
 		*/
 		if cerr := execCtx.Err(); cerr != nil {
-			w.finishCancelled(rec, cerr)
+			w.finishCancelled(log, rec, cerr)
 			return
 		}
 		rec.Status = job.StatusFailed
 		rec.Err = err.Error()
-		w.save(rec)
+		if w.save(rec) {
+			log.Error("resource acquire failed", "error", err)
+		}
 		return
 	}
 	defer gate() // released after the final save, before the claim is released
@@ -142,14 +156,21 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 			return
 		}
 
+		log.Info("job started", "attempt", attempt)
+
+		start := time.Now()
 		stopHeartbeat := w.startHeartbeat(rec.ID)
 		res, err := w.exec.Run(execCtx, job.Job{ID: rec.ID, Command: rec.Command})
 		stopHeartbeat() // join before the outcome save: no tick may follow the final status
+		duration := time.Since(start)
 		rec.Result = res
 		if err == nil {
 			rec.Status = job.StatusSucceeded
 			rec.Err = ""
-			w.save(rec)
+			if w.save(rec) {
+				log.Info("job succeeded", "attempt", attempt,
+					"exit_code", res.ExitCode, "duration_ms", duration.Milliseconds())
+			}
 			return
 		}
 
@@ -159,23 +180,32 @@ func (w *Worker) Handle(ctx context.Context, rec store.Record) {
 			attempt to retry — and never retry a timed-out job.
 		*/
 		if cerr := execCtx.Err(); cerr != nil {
-			w.finishCancelled(rec, cerr)
+			w.finishCancelled(log, rec, cerr)
 			return
 		}
 
 		rec.Err = err.Error()
 		if attempt == w.cfg.MaxAttempts {
 			rec.Status = job.StatusFailed
-			w.save(rec)
+			if w.save(rec) {
+				log.Warn("job failed", "attempts", attempt, "error", err)
+			}
 			return
 		}
 
-		if !w.wait(ctx, execCtx, backoffFor(w.cfg.Backoff, attempt)) {
+		// Compute the delay once: the log line must name the wait that
+		// actually happens, not a second evaluation of the same policy.
+		delay := backoffFor(w.cfg.Backoff, attempt)
+		log.Info("job retrying", "attempt", attempt,
+			"delay_ms", delay.Milliseconds(), "error", err)
+		if !w.wait(ctx, execCtx, delay) {
 			if cerr := execCtx.Err(); cerr != nil {
-				w.finishCancelled(rec, cerr)
+				w.finishCancelled(log, rec, cerr)
 			} else {
 				rec.Status = job.StatusFailed
-				w.save(rec)
+				if w.save(rec) {
+					log.Warn("job failed", "attempts", attempt, "error", err)
+				}
 			}
 			return
 		}
@@ -238,15 +268,24 @@ func (w *Worker) Running() int {
 	return len(w.running)
 }
 
-// finishCancelled records the cancel/timeout cause in the record.
-func (w *Worker) finishCancelled(rec store.Record, cause error) {
+// finishCancelled records the cancel/timeout cause in the record. The caller's
+// child logger already carries the job id; the cause picks the severity.
+func (w *Worker) finishCancelled(log *slog.Logger, rec store.Record, cause error) {
 	rec.Status = job.StatusCancelled
-	if errors.Is(cause, context.DeadlineExceeded) {
+	timedOut := errors.Is(cause, context.DeadlineExceeded)
+	if timedOut {
 		rec.Err = fmt.Sprintf("job timed out after %s", w.cfg.Timeout)
 	} else {
 		rec.Err = "job cancelled"
 	}
-	w.save(rec)
+	if !w.save(rec) {
+		return
+	}
+	if timedOut {
+		log.Warn("job timed out", "timeout", w.cfg.Timeout.String())
+	} else {
+		log.Info("job cancelled")
+	}
 }
 
 /*
@@ -296,28 +335,15 @@ func (w *Worker) wait(ctx, execCtx context.Context, d time.Duration) bool {
 	return ctx.Err() == nil && execCtx.Err() == nil
 }
 
-/*
-save persists rec and reports failure to stderr. The mutex is the same
-reasoning as V3: N workers share this Writer and an arbitrary io.Writer is
-not goroutine-safe.
-*/
+// save persists rec. A failure is logged with the job id and swallowed: the
+// queue handler has no error return, and retrying a broken store here would
+// hide the real fault behind a busy loop. slog.Handler serializes the writes.
 func (w *Worker) save(rec store.Record) bool {
 	if err := w.st.Save(rec); err != nil {
-		w.report(fmt.Errorf("save job %s: %w", rec.ID, err))
+		w.log.Error("save job failed", "job", rec.ID, "error", err)
 		return false
 	}
 	return true
-}
-
-/*
-report serializes writes to the shared stderr Writer. N workers call this
-concurrently, and an arbitrary io.Writer is not goroutine-safe — V3's rule,
-now shared by save and heartbeat failures.
-*/
-func (w *Worker) report(err error) {
-	w.errMu.Lock()
-	defer w.errMu.Unlock()
-	fmt.Fprintf(w.stderr, "forge: %v\n", err)
 }
 
 /*
@@ -351,7 +377,7 @@ func (w *Worker) startHeartbeat(id string) func() {
 						retrying a broken disk every tick would only spam stderr.
 					*/
 					if !errors.Is(err, store.ErrNotRunning) && !errors.Is(err, store.ErrNotFound) {
-						w.report(fmt.Errorf("heartbeat job %s: %w", id, err))
+						w.log.Error("heartbeat failed", "job", id, "error", err)
 					}
 					return
 				}

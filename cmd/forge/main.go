@@ -154,7 +154,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Backoff:     *retryBackoff,
 		Timeout:     *jobTimeout,
 		Heartbeat:   *heartbeatInterval,
-	}, pool, stderr)
+	}, pool, log)
 	/*
 		Recover before any worker exists: the repair must be the only writer
 		while it runs, and the queue must never see a half-repaired record.
