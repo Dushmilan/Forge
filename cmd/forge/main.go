@@ -559,8 +559,9 @@ told first — its tombstones cover a job the pool is already running. When a
 fleet server is attached, the decision is also mirrored into the store: a
 pending record is stamped cancelled so a remote claim cannot win the race the
 local tombstone cannot see, and a leased record is cancelled with a token
-bump so the zombie attempt's next heartbeat is fenced out. The fleet's held
-release is dropped here; the store now owns the truth.
+bump so the zombie attempt's next heartbeat is fenced out. A successful
+// CancelLease also releases fleet capacity: the status read and the
+mutation are separate lock acquisitions, so a claim can win between them.
 */
 type canceller struct {
 	w  *worker.Worker
@@ -579,7 +580,11 @@ func (c *canceller) Cancel(id string) {
 	}
 	switch {
 	case rec.Status == job.StatusPending:
-		_, _ = c.st.CancelLease(id)
+		if _, err := c.st.CancelLease(id); err == nil {
+			// A claim may have acquired capacity after Get observed pending;
+			// Release is idempotent when no such claim happened.
+			c.fs.Release(id)
+		}
 	case rec.Status == job.StatusRunning && rec.LeaseOwner != "":
 		if _, err := c.st.CancelLease(id); err != nil {
 			return

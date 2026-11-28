@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1393,6 +1394,73 @@ func TestCancellerCancelsRunningLease(t *testing.T) {
 	if got.LeaseToken != 2 {
 		t.Errorf("lease token = %d, want 2 (bumped past the dead lease)", got.LeaseToken)
 	}
+}
+
+// TestCancellerReleasesCapacityWhenClaimRacesPendingCancel reproduces the
+// cancel/claim interleaving without relying on scheduler timing. A real fleet
+// claim takes the only gpu and records its release; finishing it directly for a
+// retry leaves the store pending while the fleet still holds capacity, exactly
+// the state a cancel that read "pending" before the claim can observe. Cancel
+// must release that held unit even though its fresh store read says pending.
+func TestCancellerReleasesCapacityWhenClaimRacesPendingCancel(t *testing.T) {
+	st := store.New(t.TempDir())
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	met := metrics.New()
+	q := queue.New()
+	pool := resource.New(map[string]int{"gpu": 1})
+	fs := fleet.New(q, st, pool, fleet.Config{
+		MaxAttempts: 2, Backoff: time.Millisecond, LeaseTTL: time.Minute,
+	}, log, met)
+	w := worker.New(st, fakeRunner(func(context.Context, job.Job) (executor.Result, error) {
+		return executor.Result{}, nil
+	}), worker.Config{
+		MaxAttempts: 1, Backoff: time.Millisecond,
+		Timeout: time.Second, Heartbeat: time.Second,
+	}, pool, log, met)
+	c := &canceller{w: w, st: st, fs: fs}
+
+	created, _, err := st.Create(store.Record{
+		ID: "raced", Command: []string{"true"}, Status: job.StatusPending,
+		Resources: []string{"gpu"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Enqueue(context.Background(), created); err != nil {
+		t.Fatal(err)
+	}
+
+	claimReq := httptest.NewRequest(http.MethodPost, "/claim?wait=1s", nil)
+	claimReq.Header.Set("X-Worker-Id", "worker-1")
+	claimRes := httptest.NewRecorder()
+	fs.Handler().ServeHTTP(claimRes, claimReq)
+	if claimRes.Code != http.StatusOK {
+		t.Fatalf("claim status = %d, want 200: %s", claimRes.Code, claimRes.Body.String())
+	}
+	var claimed store.Record
+	if err := json.NewDecoder(claimRes.Body).Decode(&claimed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bypass the fleet handler so its held release survives while the store
+	// returns to pending. This is the resource-ownership state after the claim
+	// wins the race but before CancelLease runs.
+	now := time.Now()
+	if _, err := st.Finish(claimed.ID, claimed.LeaseToken, now, store.Outcome{
+		RetryAt: &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c.Cancel(created.ID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	release, err := pool.Acquire(ctx, []string{"gpu"})
+	if err != nil {
+		t.Fatalf("gpu capacity was not released after racing cancel: %v", err)
+	}
+	release()
 }
 
 // TestRunServeFleetListenerSpeaksTheFleetProtocol pins that -fleet-addr binds
