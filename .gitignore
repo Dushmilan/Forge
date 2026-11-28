@@ -9,6 +9,9 @@
 *.cover
 *.prof
 
+# Captured profiles (make profile)
+/profiles/
+
 # Editor / OS noise
 .DS_Store
 .idea/
