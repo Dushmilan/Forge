@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -18,8 +19,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dushmilan/Forge/internal/executor"
+	"github.com/Dushmilan/Forge/internal/fleet"
 	"github.com/Dushmilan/Forge/internal/job"
+	"github.com/Dushmilan/Forge/internal/metrics"
+	"github.com/Dushmilan/Forge/internal/queue"
+	"github.com/Dushmilan/Forge/internal/resource"
 	"github.com/Dushmilan/Forge/internal/store"
+	"github.com/Dushmilan/Forge/internal/worker"
 )
 
 // TestRunWithNoArgsPrintsUsage pins the CLI contract for a missing command:
@@ -1280,7 +1287,7 @@ func TestShutdownServersGivesEachServerItsOwnBudget(t *testing.T) {
 	<-entered
 
 	start := time.Now()
-	shutdownServers(api, admin, 2*time.Second, 50*time.Millisecond)
+	shutdownServers(api, admin, nil, 2*time.Second, 50*time.Millisecond, 50*time.Millisecond)
 	elapsed := time.Since(start)
 
 	admin.Close() // force the stuck connection closed so the goroutines end
@@ -1290,5 +1297,161 @@ func TestShutdownServersGivesEachServerItsOwnBudget(t *testing.T) {
 
 	if elapsed >= time.Second {
 		t.Errorf("shutdownServers took %v; the admin budget must not consume the API budget", elapsed)
+	}
+}
+
+// TestServeRejectsNonPositiveLeaseTTL pins the -lease-ttl validation. A zero
+// or negative TTL would mark every lease stale the instant it is granted, so
+// the flag is a startup usage error (exit 2) reported by the logger — the same
+// discipline as -job-timeout and -heartbeat-interval.
+func TestServeRejectsNonPositiveLeaseTTL(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runServe(context.Background(), []string{
+		"-lease-ttl", "0", "-data", t.TempDir(),
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Errorf("runServe(-lease-ttl 0) = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "lease-ttl must be > 0") {
+		t.Errorf("stderr = %q, want the lease-ttl validation message", stderr.String())
+	}
+}
+
+// newFleetCanceller builds a composite canceller over a real store, a real
+// fleet server, and a real worker. Only local state is needed: the canceller
+// reads the record's status to decide which owner the cancel must inform —
+// the local worker's map, the store's pending slot, or the fleet's held lease.
+func newFleetCanceller(t *testing.T) (*store.Store, *fleet.Server, *canceller) {
+	t.Helper()
+	st := store.New(t.TempDir())
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	met := metrics.New()
+	q := queue.New()
+	pool := resource.New(nil)
+	fs := fleet.New(q, st, pool, fleet.Config{
+		MaxAttempts: 2, Backoff: time.Millisecond, LeaseTTL: time.Minute,
+	}, log, met)
+	w := worker.New(st, fakeRunner(func(context.Context, job.Job) (executor.Result, error) {
+		return executor.Result{}, nil
+	}), worker.Config{
+		MaxAttempts: 1, Backoff: time.Millisecond,
+		Timeout: time.Second, Heartbeat: time.Second,
+	}, pool, log, met)
+	return st, fs, &canceller{w: w, st: st, fs: fs}
+}
+
+// TestCancellerStampsPendingWithFleet pins the race the composite canceller
+// exists for: with a fleet listening, a pending record's DELETE must also
+// leave the store's pending state — the local tombstone alone cannot stop a
+// remote claim that already saw the queue entry.
+func TestCancellerStampsPendingWithFleet(t *testing.T) {
+	st, _, c := newFleetCanceller(t)
+	if _, _, err := st.Create(store.Record{
+		ID: "a", Command: []string{"true"}, Status: job.StatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c.Cancel("a")
+
+	got, err := st.Get("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != job.StatusCancelled {
+		t.Errorf("status = %q, want cancelled", got.Status)
+	}
+}
+
+// TestCancellerCancelsRunningLease pins the other arm: a record leased to a
+// remote worker becomes cancelled in the store (a legal running transition),
+// its lease identity is cleared, and the token is bumped so the zombie
+// attempt's late Finish/Heartbeat is fenced out.
+func TestCancellerCancelsRunningLease(t *testing.T) {
+	st, _, c := newFleetCanceller(t)
+	if _, _, err := st.Create(store.Record{
+		ID: "b", Command: []string{"true"}, Status: job.StatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Claim("b", "worker-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	c.Cancel("b")
+
+	got, err := st.Get("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != job.StatusCancelled {
+		t.Errorf("status = %q, want cancelled", got.Status)
+	}
+	if got.LeaseOwner != "" {
+		t.Errorf("lease owner = %q, want cleared", got.LeaseOwner)
+	}
+	if got.LeaseToken != 2 {
+		t.Errorf("lease token = %d, want 2 (bumped past the dead lease)", got.LeaseToken)
+	}
+}
+
+// TestRunServeFleetListenerSpeaksTheFleetProtocol pins that -fleet-addr binds
+// a third listener carrying the fleet mux, not the job API: an empty queue
+// answers 204 (a worker's long-poll found nothing), a claim without the
+// worker id header is a 400, and the submission route is absent. The worker
+// pool runs here too — it has nothing to claim, so the 204 cannot race it.
+func TestRunServeFleetListenerSpeaksTheFleetProtocol(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	out := newLineWriter()
+	code := make(chan int, 1)
+	go func() {
+		code <- runServe(ctx, []string{
+			"-addr", "127.0.0.1:0", "-fleet-addr", "127.0.0.1:0", "-data", t.TempDir(),
+		}, out, io.Discard)
+	}()
+
+	_ = readAddr(t, out, "listening on ")
+	fleetAddr := readAddr(t, out, "fleet listening on ")
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+fleetAddr+"/claim?wait=5ms", nil)
+	req.Header.Set("X-Worker-Id", "w-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /claim: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("empty /claim = %d, want 204", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, "http://"+fleetAddr+"/claim?wait=5ms", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /claim without header: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("/claim without worker id = %d, want 400", resp.StatusCode)
+	}
+
+	resp, err = http.Get("http://" + fleetAddr + "/jobs/ghost")
+	if err != nil {
+		t.Fatalf("GET fleet /jobs: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("fleet /jobs = %d, want 404 (the submission API is a different listener)", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case c := <-code:
+		if c != 0 {
+			t.Errorf("runServe() = %d, want 0", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runServe did not shut down")
 	}
 }

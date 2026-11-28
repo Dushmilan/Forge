@@ -18,11 +18,15 @@ func TestMetricsCountersRenderAsJSON(t *testing.T) {
 	m.JobFailed()
 	m.JobCancelled()
 	m.Retry()
+	m.FleetClaim()
+	m.LeaseExpired()
+	m.FencedReject()
 
 	got := render(t, m)
 	want := map[string]float64{
 		"jobs_submitted": 1, "attempts_started": 1, "jobs_succeeded": 1,
 		"jobs_failed": 1, "jobs_cancelled": 1, "retries": 1,
+		"fleet_claims": 1, "leases_expired": 1, "fenced_rejections": 1,
 	}
 	for k, v := range want {
 		if got[k] != v {

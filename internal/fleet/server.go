@@ -147,6 +147,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.hold(claimed.ID, release)
+	s.m.FleetClaim()
 	writeJSON(w, http.StatusOK, claimed)
 }
 
@@ -186,6 +187,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrNotRunning), errors.Is(err, store.ErrLeaseLost):
+		s.m.FencedReject()
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -230,6 +232,9 @@ func (s *Server) handleComplete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// A fenced-out completion owns nothing anymore: the capacity may
 		// already belong to the record's new lease, so do not release it.
+		if errors.Is(err, store.ErrNotRunning) || errors.Is(err, store.ErrLeaseLost) {
+			s.m.FencedReject()
+		}
 		writeStoreError(w, err)
 		return
 	}

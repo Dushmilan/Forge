@@ -46,6 +46,7 @@ func New() *Metrics {
 	for _, key := range []string{
 		"jobs_submitted", "attempts_started", "jobs_succeeded",
 		"jobs_failed", "jobs_cancelled", "retries",
+		"fleet_claims", "leases_expired", "fenced_rejections",
 	} {
 		m.vars.Add(key, 0)
 	}
@@ -94,6 +95,19 @@ func (m *Metrics) JobFailed() { m.vars.Add("jobs_failed", 1) }
 func (m *Metrics) JobCancelled() { m.vars.Add("jobs_cancelled", 1) }
 
 func (m *Metrics) Retry() { m.vars.Add("retries", 1) }
+
+/*
+The V11 counters describe the fleet's edge: a claim handed to a remote
+worker, a lease the sweeper had to expire, and a write the fence refused.
+They are counters (Add), not gauges: an operator wants "how many zombies
+were fenced out over time?", and a scrape-time function cannot answer that.
+*/
+
+func (m *Metrics) FleetClaim() { m.vars.Add("fleet_claims", 1) }
+
+func (m *Metrics) LeaseExpired() { m.vars.Add("leases_expired", 1) }
+
+func (m *Metrics) FencedReject() { m.vars.Add("fenced_rejections", 1) }
 
 // SetGauges registers values that describe the present, not a total. A counter
 // is stored state (Add); a gauge is a function evaluated at scrape time, which

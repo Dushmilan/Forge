@@ -21,6 +21,7 @@ import (
 
 	"github.com/Dushmilan/Forge/internal/api"
 	"github.com/Dushmilan/Forge/internal/executor"
+	"github.com/Dushmilan/Forge/internal/fleet"
 	"github.com/Dushmilan/Forge/internal/job"
 	"github.com/Dushmilan/Forge/internal/metrics"
 	"github.com/Dushmilan/Forge/internal/queue"
@@ -107,6 +108,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	logFormat := fs.String("log-format", "text", "log format: text or json")
 	logLevel := fs.String("log-level", "info", "log level: debug, info, warn, error")
 	debugAddr := fs.String("debug-addr", "", "address for /debug/vars and /debug/pprof (empty disables)")
+	fleetAddr := fs.String("fleet-addr", "", "address for the worker fleet API (empty disables)")
+	leaseTTL := fs.Duration("lease-ttl", 10*time.Second, "how long a remote lease survives without a heartbeat")
 	if err := fs.Parse(args); err != nil {
 		return 2 // flag misuse is a usage error, like no-args in run
 	}
@@ -147,6 +150,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		log.Error("-heartbeat-interval must be > 0")
 		return 2 // time.NewTicker panics on a non-positive interval
 	}
+	if *leaseTTL <= 0 {
+		log.Error("-lease-ttl must be > 0")
+		return 2 // a non-positive TTL marks every lease stale the moment it is granted
+	}
 
 	var e executor.Executor
 	st := store.New(*data)
@@ -159,6 +166,20 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Timeout:     *jobTimeout,
 		Heartbeat:   *heartbeatInterval,
 	}, pool, log, met)
+	/*
+		The fleet server exists only when an address is configured. A nil
+		fleet.Server is the "V10 mode" signal threaded through everything
+		below: no third listener, no sweeper, and a canceller that never
+		touches the store beyond the local worker's tombstone.
+	*/
+	var fsrv *fleet.Server
+	if *fleetAddr != "" {
+		fsrv = fleet.New(q, st, pool, fleet.Config{
+			MaxAttempts: *maxAttempts,
+			Backoff:     *retryBackoff,
+			LeaseTTL:    *leaseTTL,
+		}, log, met)
+	}
 	/*
 		Gauges are functions, not stored values: each scrape asks "how many
 		now?", which is why SetGauges takes closures rather than numbers.
@@ -178,14 +199,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		larger than the queue's 64-slot buffer would otherwise block the
 		startup goroutine forever with no receiver.
 	*/
-	requeue, err := recovery.Recover(st, recovery.Config{MaxAttempts: *maxAttempts})
+	requeue, err := recovery.Recover(st, recovery.Config{
+		MaxAttempts: *maxAttempts,
+		LeaseTTL:    *leaseTTL,
+		Backoff:     *retryBackoff,
+		Fleet:       fsrv != nil,
+	})
 	if err != nil {
 		log.Error("recovery failed", "error", err)
 		return 1 // serving on a store we could not repair would hide the problem
 	}
 	srv := &http.Server{
 		Addr:    *addr,
-		Handler: api.New(ctx, q, st, w, pool, log, met).Handler(),
+		Handler: api.New(ctx, q, st, &canceller{w: w, st: st, fs: fsrv}, pool, log, met).Handler(),
 	}
 
 	// Listen ourselves instead of srv.ListenAndServe() so we can print the
@@ -228,6 +254,27 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		adminSrv = &http.Server{Handler: adminMux}
 	}
 	/*
+		The fleet listener is a third trust boundary, mirroring the debug
+		surface: its own mux, its own http.Server, bound before the pool
+		starts so a busy port fails startup instead of stranding workers. It
+		is never added to the public API mux — remote workers must not share
+		the submission surface.
+	*/
+	var fleetSrv *http.Server
+	var fleetLn net.Listener
+	if fsrv != nil {
+		fleetLn, err = net.Listen("tcp", *fleetAddr)
+		if err != nil {
+			log.Error("fleet listen failed", "error", err)
+			_ = ln.Close()
+			if adminLn != nil {
+				_ = adminLn.Close()
+			}
+			return 1
+		}
+		fleetSrv = &http.Server{Handler: fsrv.Handler()}
+	}
+	/*
 		One context governs server AND worker pool: the same signal that
 		stops accepting requests also stops every worker loop. Queue.Run
 		waits on its internal WaitGroup until all in-flight jobs finish, so
@@ -246,9 +293,67 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			}
 		}
 	}
+	/*
+		The sweeper is fleet-gated and ticker-driven: a lease is a liveness
+		claim, and liveness is a function of the clock, so a ticker is the
+		honest shape. Period = TTL/2, so a lease that just went stale is
+		noticed within half a TTL. sweeperDone is closed even when the
+		sweeper is disabled, so shutdown has a single join shape.
+	*/
+	sweeperDone := make(chan struct{})
+	// A no-op until a fleet server exists: both shutdown paths call it
+	// unconditionally, so the join below never depends on which branch ran.
+	stopSweep := func() {}
+	if fsrv != nil {
+		period := *leaseTTL / 2
+		if period < time.Millisecond {
+			period = time.Millisecond // a pathological TTL must not become a hot loop
+		}
+		/* The sweeper owns a derived context: a serve failure must stop it
+		exactly like a signal does, so both exit paths can join it without
+		depending on who cancelled what. */
+		sweepCtx, cancelSweep := context.WithCancel(ctx)
+		stopSweep = cancelSweep
+		go func() {
+			defer close(sweeperDone)
+			ticker := time.NewTicker(period)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-sweepCtx.Done():
+					return
+				case now := <-ticker.C:
+					expired, err := recovery.Sweep(st, recovery.Config{
+						MaxAttempts: *maxAttempts,
+						LeaseTTL:    *leaseTTL,
+						Backoff:     *retryBackoff,
+					}, now)
+					if err != nil {
+						log.Error("lease sweep failed", "error", err)
+						continue
+					}
+					for _, rec := range expired {
+						met.LeaseExpired()
+						/* Release before enqueue: the dead lease's
+						capacity must not gate the next claim of the same
+						record. */
+						fsrv.Release(rec.ID)
+						if err := q.Enqueue(sweepCtx, rec); err != nil {
+							log.Error("lease requeue failed", "job", rec.ID, "error", err)
+						}
+					}
+				}
+			}
+		}()
+	} else {
+		close(sweeperDone)
+	}
 	fmt.Fprintf(stdout, "listening on %s\n", ln.Addr())
 	if adminLn != nil {
 		fmt.Fprintf(stdout, "debug listening on %s\n", adminLn.Addr())
+	}
+	if fleetLn != nil {
+		fmt.Fprintf(stdout, "fleet listening on %s\n", fleetLn.Addr())
 	}
 
 	/*
@@ -269,6 +374,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		close(adminDone)
 	}
 
+	fleetDone := make(chan struct{})
+	if fleetSrv != nil {
+		go func() {
+			defer close(fleetDone)
+			if err := fleetSrv.Serve(fleetLn); err != nil &&
+				!errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				log.Error("fleet serve failed", "error", err)
+			}
+		}()
+	} else {
+		close(fleetDone)
+	}
+
 	// Serve in a goroutine; the main goroutine selects between the two
 	// outcomes. This goroutine exists to bridge ctx → Shutdown, not to run
 	// jobs — running them is the worker pool started above.
@@ -281,13 +399,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			Two servers, two budgets: a debug request can outlive its own
 			shutdown without spending the job API's drain time.
 		*/
-		shutdownServers(srv, adminSrv, 5*time.Second, 2*time.Second)
+		shutdownServers(srv, adminSrv, fleetSrv, 5*time.Second, 2*time.Second, 2*time.Second)
 		<-adminDone
+		<-fleetDone
+		stopSweep()
+		<-sweeperDone // the sweeper enqueues through its own ctx: join before the pool
 		// Belt and braces: if Shutdown raced ahead of Serve registering the
 		// listener, closing it ourselves still guarantees Serve returns.
 		// net.ErrClosed (from that close) and http.ErrServerClosed (from
 		// Shutdown) both mean "we meant to stop" — not a failure.
 		_ = ln.Close()
+		if fleetLn != nil {
+			_ = fleetLn.Close()
+		}
 		<-serveErr // join: don't return until the serving goroutine has
 		/*
 			Restore default signal handling BEFORE joining the worker: the
@@ -311,7 +435,13 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		if adminSrv != nil {
 			_ = adminSrv.Close()
 		}
+		if fleetSrv != nil {
+			_ = fleetSrv.Close()
+		}
 		<-adminDone
+		<-fleetDone
+		stopSweep()
+		<-sweeperDone
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			log.Error("serve failed", "error", err)
 			return 1
@@ -321,19 +451,61 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 /*
-shutdownServers drains the debug server first, then the job API, each with its
-own deadline. One shared context let a 30s CPU profile consume the whole API
-budget; the diagnostic surface must never delay real request draining.
+shutdownServers drains the diagnostic and fleet surfaces first, then the job
+API, each with its own deadline. One shared context let a 30s CPU profile
+consume the whole API budget; the diagnostic surface must never delay real
+request draining. The fleet server gets its own budget for the same reason: a
+parked long-poll must not eat the API's drain time.
 */
-func shutdownServers(apiSrv, adminSrv *http.Server, apiTimeout, adminTimeout time.Duration) {
+func shutdownServers(apiSrv, adminSrv, fleetSrv *http.Server, apiTimeout, adminTimeout, fleetTimeout time.Duration) {
 	if adminSrv != nil {
 		adminCtx, cancelAdmin := context.WithTimeout(context.Background(), adminTimeout)
 		_ = adminSrv.Shutdown(adminCtx)
 		cancelAdmin()
 	}
+	if fleetSrv != nil {
+		fleetCtx, cancelFleet := context.WithTimeout(context.Background(), fleetTimeout)
+		_ = fleetSrv.Shutdown(fleetCtx)
+		cancelFleet()
+	}
 	apiCtx, cancelAPI := context.WithTimeout(context.Background(), apiTimeout)
 	defer cancelAPI()
 	_ = apiSrv.Shutdown(apiCtx)
+}
+
+/*
+canceller is api.Canceller's composite form. The local worker pool is always
+told first — its tombstones cover a job the pool is already running. When a
+fleet server is attached, the decision is also mirrored into the store: a
+pending record is stamped cancelled so a remote claim cannot win the race the
+local tombstone cannot see, and a leased record is cancelled with a token
+bump so the zombie attempt's next heartbeat is fenced out. The fleet's held
+release is dropped here; the store now owns the truth.
+*/
+type canceller struct {
+	w  *worker.Worker
+	st *store.Store
+	fs *fleet.Server
+}
+
+func (c *canceller) Cancel(id string) {
+	c.w.Cancel(id)
+	if c.fs == nil {
+		return
+	}
+	rec, err := c.st.Get(id)
+	if err != nil {
+		return // unknown or unreadable: the local cancel is all there is
+	}
+	switch {
+	case rec.Status == job.StatusPending:
+		_, _ = c.st.CancelLease(id)
+	case rec.Status == job.StatusRunning && rec.LeaseOwner != "":
+		if _, err := c.st.CancelLease(id); err != nil {
+			return
+		}
+		c.fs.Release(id)
+	}
 }
 
 /*
