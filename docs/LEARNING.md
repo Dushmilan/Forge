@@ -30,9 +30,22 @@ Template:
 - **What I built:** `internal/job` (Job, Status, Validate), `internal/executor`
   (Executor, Result, Runner seam), and a testable `cmd/forge` entrypoint that
   prints usage, runs one command, and propagates its exit code.
-- **What surprised me:** _(you)_
-- **Idiom worth remembering:** _(you)_
-- **Next time:** _(you)_
+- **What surprised me:** That interfaces are satisfied by shape alone. I went
+  looking for where `Status` declares `String()` and there is nothing to find:
+  the method exists, `fmt` uses it. `io.Writer` is the same trick at scale; one
+  `&bytes.Buffer` in a test replaces the process's stdout without any mocking
+  machinery. And `os/exec` reports two different failures: `sh -c 'exit 3'` is
+  a process that ran and failed, a missing binary never started at all. Keeping
+  those distinct is what lets the exit code survive the trip.
+- **Idiom worth remembering:** Hand the seams in as parameters.
+  `run(args, stdout, stderr)` puts every side effect behind an argument, so the
+  testable core never touches the process and `main` only chooses exit codes.
+  Wrap with `%w` at the boundary and inspect with `errors.Is` at the decision;
+  a sentinel wrapped twice is still findable.
+- **Next time:** Reach for the table as soon as there is a second case. The
+  CLI's exit paths (usage, success, non-zero exit, invalid job) became one table
+  of inputs and wanted codes, and adding a case stopped meaning adding a test
+  function.
 
 ## V1 — API + persistent jobs
 
@@ -51,9 +64,20 @@ Template:
 - **What I built:** `internal/store` (JSON file store), `internal/api`
   (POST /jobs runs synchronously and persists; GET /jobs/{id} reads it
   back), and a `forge serve` subcommand that hosts them until interrupted.
-- **What surprised me:** _(you)_
-- **Idiom worth remembering:** _(you)_
-- **Next time:** _(you)_
+- **What surprised me:** That the concurrency arrived before I wrote any.
+  `net/http` serves each request on its own goroutine, so the store needed a
+  mutex in V1, two versions before I typed `go` myself. And durability is two
+  lines: write a temp file beside the target, `os.Rename` over it. The rename
+  is atomic, so a crash at any instant leaves the old file or the new one,
+  never a torn one.
+- **Idiom worth remembering:** `fs.ErrNotExist` means empty, not broken. A
+  missing `jobs.json` on a fresh data dir is a first boot, not a corruption
+  event, and treating it that way deletes a whole error path.
+  `signal.NotifyContext` turns Ctrl-C into a context the server already speaks,
+  so shutdown is a `return`, not a cleanup scramble.
+- **Next time:** Pin the JSON contract before the handlers. Errors cross the
+  boundary as strings and nothing else; deciding that first kept `api` from
+  trying to carry Go `error` values across a boundary `errors.Is` cannot cross.
 
 ## V2 — Queue + worker
 
@@ -74,9 +98,21 @@ Template:
   async API (`POST /jobs` answers 202 with a pending record; `GET` observes
   `pending → running → final` live), and `forge serve` wiring one context
   through both server and worker.
-- **What surprised me:** _(you)_
-- **Idiom worth remembering:** _(you)_
-- **Next time:** _(you)_
+- **What surprised me:** That `select` does not prioritize. When `ctx.Done()`
+  and the queue are ready in the same instant, Go chooses pseudo-randomly
+  between them; "cancellation wins over delivery" is a rule I had to write
+  myself, as an explicit re-check after every wake. And the container: one
+  buffered channel replaced the queue-plus-mutex-plus-condition-variable
+  design I arrived with, all three of them, in a single declaration.
+- **Idiom worth remembering:** A blocking send belongs inside a `select` with
+  `ctx.Done()`. An enqueue that can block must also be able to give up, or
+  shutdown deadlocks on a full queue. And test goroutines with gates and
+  deadlines: block the handler on a channel the test controls, put a timeout on
+  the observation, never `time.Sleep` toward an outcome.
+- **Next time:** Write down the wakeup contract before choosing the container.
+  Two wakeup reasons (work arrived, stop) made a channel ideal; the version
+  where a record can be queued but not yet takeable has to demote that channel
+  to a signal. I could have named that seam in advance.
 
 ## V3 — Concurrent workers
 
@@ -96,9 +132,20 @@ Template:
 - **What I built:** A `WaitGroup`-backed worker pool in `internal/queue`
   (`Queue.Run(ctx, workers, handler)`), race-safe `stderr` reporting in
   `newJobHandler`, and `-workers` (default 4) on `forge serve`.
-- **What surprised me:** _(you)_
-- **Idiom worth remembering:** _(you)_
-- **Next time:** _(you)_
+- **What surprised me:** That the suite was green and `-race` still failed. N
+  workers writing errors to one `stderr` is a race the functional assertions
+  never observe; the detector did, and the mutex went exactly where the shared
+  writes were. The pleasant half: the pool itself cost zero queue changes,
+  because a channel already hands each record to exactly one receiver.
+- **Idiom worth remembering:** The WaitGroup contract in one breath: `Add(1)`
+  on the parent before the `go`, `defer wg.Done()` as the child's first act,
+  `Wait` to join. Prove concurrency with a barrier instead of a sleep: every
+  worker signals on entry, the test proceeds only once all N have arrived, so
+  "they really ran together" is observed, not assumed.
+- **Next time:** Make `-race` the default, not an audit. I ran it after the
+  pool worked and it caught races the green tests had blessed; from this
+  version on it rides in every test command, because a race that survives a
+  passing suite is the expensive kind.
 
 ## V4 — Retries + cancellation
 
@@ -120,9 +167,23 @@ Template:
 - **What I built:** context-aware `executor.Runner`; a `worker` package with
   retries, exponential backoff, timeouts, and cancel-by-id; `StatusCancelled`;
   `DELETE /jobs/{id}`; `-max-attempts`, `-retry-backoff`, `-job-timeout`.
-- **What surprised me:** _(you)_
-- **Idiom worth remembering:** _(you)_
-- **Next time:** _(you)_
+- **What surprised me:** That Go ships `context.WithoutCancel`. The attempt
+  had to survive server shutdown yet still die on job cancellation or timeout,
+  and detaching a context from its parent is a named standard-library call,
+  not a wrapper goroutine of my own. The second: a context-killed child reports
+  "signal: killed", which erases the reason. Preferring `ctx.Err()` over the
+  signal string is what keeps `errors.Is(err, context.Canceled)` true across
+  the process boundary.
+- **Idiom worth remembering:** Treat `defer` as a cleanup ledger: the cancel
+  func, the backoff timer's `Stop`, the registry slot, each registered at
+  acquisition, so cancellation and success exit through the same door. Backoff
+  is a `time.NewTimer` inside a `select` on `ctx.Done()`, a wait that shutdown
+  can interrupt, where `time.Sleep` would ignore it.
+- **Next time:** Name the context lifetimes before wiring them. "Server, job,
+  attempt" written down turned every question (does Ctrl-C stop a running
+  attempt? does DELETE?) into a lookup. The tombstone followed from honesty
+  about the container: a record already sent to a channel cannot be un-sent,
+  so cancelling a queued job means marking it, not removing it.
 
 ## V5 — Heartbeats + failure recovery
 
@@ -403,7 +464,13 @@ Template:
   a fresh `Get` still says pending, because a cancelled record must never
   return to the queue. Second surprise: the fence error in `/complete` must
   NOT release resources — by then the lease may belong to a new owner, and
-  capacity is matched by token, not by record ID.
+  capacity is matched by token, not by record ID. Third surprise, found by
+  review after the tag: reading a status and then acting on it are two separate
+  lock acquisitions. `Cancel` read `pending`, called `CancelLease` a moment
+  later, and a fleet claim won the record in between, taking its capacity with
+  an owner that would never release it. The fix is cheap because `Release` is
+  idempotent: release after every successful `CancelLease`, and the genuinely
+  pending case releases nothing.
 - **Idiom worth remembering:** delete-then-call for exactly-once release.
   `Release` deletes the held entry under the mutex, then calls the release
   closure outside it, so concurrent releases cannot double-release or hold
