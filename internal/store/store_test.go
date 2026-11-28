@@ -1210,3 +1210,199 @@ func TestClaimAfterRetryBumpsToken(t *testing.T) {
 		t.Fatalf("reclaim = token %d owner %q attempts %d, want 2/\"w-2\"/2", got.LeaseToken, got.LeaseOwner, got.Attempts)
 	}
 }
+
+// TestExpireRequeuesWithFreshToken pins live recovery as one atomic step: the
+// token is bumped in the same critical section that requeues the record, so
+// the expired worker's identity is dead the instant the record goes back to
+// pending. A requeued record carrying its old owner would let that worker's
+// heartbeat keep it looking alive — the exact zombie the fence exists to stop.
+func TestExpireRequeuesWithFreshToken(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	retryAt := now.Add(time.Second)
+	got, err := s.Expire("j1", &retryAt)
+	if err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	if got.Status != job.StatusPending {
+		t.Fatalf("status = %s, want pending", got.Status)
+	}
+	if got.ReadyAt == nil || !got.ReadyAt.Equal(retryAt) {
+		t.Fatalf("ReadyAt = %v, want %v", got.ReadyAt, retryAt)
+	}
+	if got.LeaseOwner != "" || got.LeaseToken != 2 {
+		t.Fatalf("lease = %d/%q, want 2/\"\"", got.LeaseToken, got.LeaseOwner)
+	}
+	if got.Attempts != 1 {
+		t.Fatalf("Attempts = %d, want 1 (expiry does not refund or spend a retry)", got.Attempts)
+	}
+}
+
+// TestExpireExhaustedFails pins the other expiry exit: with no retry left the
+// record fails instead of requeueing — the same adjudication Recover makes at
+// boot, now applied to a lease that went silent mid-flight.
+func TestExpireExhaustedFails(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	got, err := s.Expire("j1", nil)
+	if err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	if got.Status != job.StatusFailed || got.LeaseOwner != "" {
+		t.Fatalf("expire = %s/%q, want failed/\"\"", got.Status, got.LeaseOwner)
+	}
+}
+
+// TestExpireRejectsNonRunning pins the liveness guard: expiry only reaps a
+// lease that exists. Anything not running answers ErrNotRunning and is left
+// untouched — the sweeper treats that as "someone else already settled it".
+func TestExpireRejectsNonRunning(t *testing.T) {
+	s := store.New(t.TempDir())
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if _, err := s.Expire("j1", nil); !errors.Is(err, store.ErrNotRunning) {
+		t.Fatalf("Expire(pending) = %v, want ErrNotRunning", err)
+	}
+	if _, err := s.Get("j1"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+}
+
+// TestCancelLeaseFromPendingAndRunning pins server-side cancellation: the only
+// path that moves pending→cancelled, so a cancel can beat a remote claim, and
+// the running exit that clears the owner before the record turns terminal.
+// Both bump the token, fencing any in-flight attempt out of the next write.
+func TestCancelLeaseFromPendingAndRunning(t *testing.T) {
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("pending", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		got, err := s.CancelLease("j1")
+		if err != nil {
+			t.Fatalf("CancelLease: %v", err)
+		}
+		if got.Status != job.StatusCancelled || got.LeaseOwner != "" || got.LeaseToken != 1 {
+			t.Fatalf("cancel = %s/%q/%d, want cancelled/\"\"/1", got.Status, got.LeaseOwner, got.LeaseToken)
+		}
+	})
+
+	t.Run("running", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, err := s.Claim("j1", "w-1", now); err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		got, err := s.CancelLease("j1")
+		if err != nil {
+			t.Fatalf("CancelLease: %v", err)
+		}
+		if got.Status != job.StatusCancelled || got.LeaseOwner != "" || got.LeaseToken != 2 {
+			t.Fatalf("cancel = %s/%q/%d, want cancelled/\"\"/2", got.Status, got.LeaseOwner, got.LeaseToken)
+		}
+	})
+}
+
+// TestFenceInvariantNoLeaseOnPending pins the invariant every recovery path
+// must preserve: a record that is not running carries no lease owner. This is
+// the property a Save-based sweep would silently break — sweeping with a
+// whole-record Save leaves the dead identity behind on the requeued record —
+// so it is asserted across every path that returns a lease to the queue.
+func TestFenceInvariantNoLeaseOnPending(t *testing.T) {
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	paths := map[string]func(t *testing.T, s *store.Store){
+		"expire": func(t *testing.T, s *store.Store) {
+			if _, err := s.Claim("j1", "w-1", now); err != nil {
+				t.Fatalf("Claim: %v", err)
+			}
+			retryAt := now.Add(time.Second)
+			if _, err := s.Expire("j1", &retryAt); err != nil {
+				t.Fatalf("Expire: %v", err)
+			}
+		},
+		"finish-retry": func(t *testing.T, s *store.Store) {
+			if _, err := s.Claim("j1", "w-1", now); err != nil {
+				t.Fatalf("Claim: %v", err)
+			}
+			retryAt := now.Add(time.Second)
+			if _, err := s.Finish("j1", 1, now, store.Outcome{Err: "exit 1", RetryAt: &retryAt}); err != nil {
+				t.Fatalf("Finish: %v", err)
+			}
+		},
+		"cancel-pending": func(t *testing.T, s *store.Store) {
+			if _, err := s.CancelLease("j1"); err != nil {
+				t.Fatalf("CancelLease: %v", err)
+			}
+		},
+	}
+	for name, path := range paths {
+		t.Run(name, func(t *testing.T) {
+			s := store.New(t.TempDir())
+			if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			path(t, s)
+
+			all, err := s.List()
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			for _, rec := range all {
+				if rec.Status != job.StatusRunning && rec.LeaseOwner != "" {
+					t.Errorf("%s record %s carries LeaseOwner %q; only a running record may own a lease",
+						rec.Status, rec.ID, rec.LeaseOwner)
+				}
+			}
+		})
+	}
+}
+
+// TestExpireClonesReadyAt pins edge isolation for the new field: ReadyAt is a
+// pointer, so the returned record must carry its own clone. Otherwise a caller
+// could move the store's requeue clock through the value it was handed.
+func TestExpireClonesReadyAt(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	retryAt := now.Add(time.Second)
+	got, err := s.Expire("j1", &retryAt)
+	if err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+
+	later := retryAt.Add(time.Hour)
+	*got.ReadyAt = later
+
+	again, err := s.Get("j1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !again.ReadyAt.Equal(retryAt) {
+		t.Fatalf("mutating Expire's ReadyAt moved the store's clock to %v, want %v", again.ReadyAt, retryAt)
+	}
+}

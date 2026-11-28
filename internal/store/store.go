@@ -480,6 +480,83 @@ func (s *Store) Finish(id string, token int64, now time.Time, o Outcome) (Record
 }
 
 /*
+Expire reaps one silent lease and hands the record back to the queue — live
+recovery, and the step a whole-record Save cannot do safely. Bumping the token
+and clearing the owner happen in the same critical section as the status
+change, so the instant the record is pending again its old worker is already
+fenced out (the fence invariant: no non-running record carries a LeaseOwner).
+A non-running record answers ErrNotRunning — someone else settled it first,
+and the sweeper simply moves on.
+*/
+func (s *Store) Expire(id string, retryAt *time.Time) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.loadErr != nil {
+		return Record{}, s.loadErr
+	}
+	m := s.records
+	r, ok := m[id]
+	if !ok {
+		return Record{}, fmt.Errorf("store: job %q: %w", id, ErrNotFound)
+	}
+	if r.Status != job.StatusRunning {
+		return Record{}, fmt.Errorf("store: job %q is %s: %w", id, r.Status, ErrNotRunning)
+	}
+	r.LeaseToken++
+	r.LeaseOwner = ""
+	if retryAt != nil {
+		// Copy the instant, not the pointer: a *time.Time is one word, so a
+		// caller-held pointer would let the caller move the store's clock.
+		at := *retryAt
+		r.Status = job.StatusPending
+		r.ReadyAt = &at
+	} else {
+		r.Status = job.StatusFailed
+		r.ReadyAt = nil
+	}
+	m[id] = r
+	if err := s.writeLocked(m); err != nil {
+		return Record{}, err
+	}
+	return cloneRecord(r), nil
+}
+
+/*
+CancelLease is the server-side cancel path for fleet records. It is the only
+mutation that moves pending→cancelled, which is what lets a cancel beat a
+remote claim; on a running record it turns the lease terminal and bumps the
+token so the in-flight attempt's next heartbeat or result is fenced out. A
+terminal record answers ErrNotRunning — cancelling twice is not an error worth
+retrying, and the API has already checked Terminal.
+*/
+func (s *Store) CancelLease(id string) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.loadErr != nil {
+		return Record{}, s.loadErr
+	}
+	m := s.records
+	r, ok := m[id]
+	if !ok {
+		return Record{}, fmt.Errorf("store: job %q: %w", id, ErrNotFound)
+	}
+	if r.Status.Terminal() {
+		return Record{}, fmt.Errorf("store: job %q is %s: %w", id, r.Status, ErrNotRunning)
+	}
+	r.Status = job.StatusCancelled
+	r.LeaseToken++
+	r.LeaseOwner = ""
+	r.ReadyAt = nil
+	m[id] = r
+	if err := s.writeLocked(m); err != nil {
+		return Record{}, err
+	}
+	return cloneRecord(r), nil
+}
+
+/*
 Heartbeat advances one record's liveness without touching status, result, or
 attempts. It exists so the heartbeat goroutine and the worker never write the
 same fields: two writers, one mutex, no lost update.
