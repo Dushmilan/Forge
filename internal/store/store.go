@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -69,6 +70,24 @@ type Record struct {
 	*/
 	Priority  job.Priority `json:"priority,omitempty"`
 	Resources []string     `json:"resources,omitempty"`
+}
+
+/*
+cloneRecord copies the reference-bearing fields — Command, Resources, and the
+heartbeat pointer — so no caller can reach the owner's authoritative values
+through a shared slice or pointer. JSON decoding used to hand out copies for
+free on every operation; a snapshot owner must make isolation explicit at its
+edges instead: every Record entering the store and every Record leaving it
+passes through here.
+*/
+func cloneRecord(r Record) Record {
+	r.Command = slices.Clone(r.Command)
+	r.Resources = slices.Clone(r.Resources)
+	if r.LastHeartbeat != nil {
+		at := *r.LastHeartbeat
+		r.LastHeartbeat = &at
+	}
+	return r
 }
 
 // Store reads and writes <dir>/jobs.json. The zero construction is New;
@@ -149,6 +168,7 @@ func (s *Store) Save(r Record) error {
 	if s.loadErr != nil {
 		return s.loadErr
 	}
+	r = cloneRecord(r)
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return fmt.Errorf("store: create %s: %w", s.dir, err)
 	}
@@ -183,6 +203,7 @@ func (s *Store) Create(r Record) (Record, bool, error) {
 	if s.loadErr != nil {
 		return Record{}, false, s.loadErr
 	}
+	r = cloneRecord(r)
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return Record{}, false, fmt.Errorf("store: create %s: %w", s.dir, err)
 	}
@@ -202,13 +223,13 @@ func (s *Store) Create(r Record) (Record, bool, error) {
 			return Record{}, false, err
 		}
 		if id, ok := ids[r.IdempotencyKey]; ok {
-			return m[id], false, nil
+			return cloneRecord(m[id]), false, nil
 		}
 	}
 	if err := s.insertLocked(m, r); err != nil {
 		return Record{}, false, err
 	}
-	return r, true, nil
+	return cloneRecord(r), true, nil
 }
 
 /*
@@ -327,7 +348,7 @@ func (s *Store) List() ([]Record, error) {
 	m := s.records
 	out := make([]Record, 0, len(m))
 	for _, r := range m {
-		out = append(out, r)
+		out = append(out, cloneRecord(r))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
@@ -345,5 +366,5 @@ func (s *Store) Get(id string) (Record, error) {
 	if !ok {
 		return Record{}, fmt.Errorf("store: job %q: %w", id, ErrNotFound)
 	}
-	return r, nil
+	return cloneRecord(r), nil
 }

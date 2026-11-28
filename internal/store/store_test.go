@@ -753,3 +753,157 @@ func TestSnapshotOwnerWritesOverExternalEdits(t *testing.T) {
 		t.Error(`owner record "mine" missing from the file`)
 	}
 }
+
+/*
+TestStoreIsolatesCallersFromSnapshot pins the V10 edge rule: the in-memory
+records are the owner's truth, so every value crossing the boundary — into
+Save/Create or out of Get/List/Create — must carry its own slices and
+pointers. Before V10, each operation decoded fresh JSON, which handed out
+copies for free; a snapshot owner has to isolate at its edges explicitly.
+*/
+func TestStoreIsolatesCallersFromSnapshot(t *testing.T) {
+	t.Run("Get returns a copy", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		if err := s.Save(store.Record{
+			ID: "j1", Command: []string{"echo", "hi"}, Status: job.StatusPending,
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := s.Get("j1")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		got.Command[0] = "mutated"
+
+		again, err := s.Get("j1")
+		if err != nil {
+			t.Fatalf("Get again: %v", err)
+		}
+		if !slices.Equal(again.Command, []string{"echo", "hi"}) {
+			t.Fatalf("mutating Get's result changed the store: command = %q", again.Command)
+		}
+	})
+
+	t.Run("Save copies caller slices", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		rec := store.Record{
+			ID: "j2", Command: []string{"echo"}, Resources: []string{"cpu"},
+			Status: job.StatusPending,
+		}
+		if err := s.Save(rec); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		rec.Command[0] = "mutated"
+		rec.Resources[0] = "gpu"
+
+		got, err := s.Get("j2")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if !slices.Equal(got.Command, []string{"echo"}) {
+			t.Errorf("mutating the caller's command changed the store: %q", got.Command)
+		}
+		if !slices.Equal(got.Resources, []string{"cpu"}) {
+			t.Errorf("mutating the caller's resources changed the store: %q", got.Resources)
+		}
+	})
+
+	t.Run("List returns copies", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		for _, id := range []string{"j1", "j2"} {
+			if err := s.Save(store.Record{
+				ID: id, Command: []string{"echo"}, Resources: []string{"cpu"},
+				Status: job.StatusPending,
+			}); err != nil {
+				t.Fatalf("Save %s: %v", id, err)
+			}
+		}
+
+		list, err := s.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		list[0].Command[0] = "mutated"
+		list[1].Resources[0] = "gpu"
+
+		again, err := s.List()
+		if err != nil {
+			t.Fatalf("List again: %v", err)
+		}
+		if !slices.Equal(again[0].Command, []string{"echo"}) {
+			t.Errorf("mutating List's command changed the store: %q", again[0].Command)
+		}
+		if !slices.Equal(again[1].Resources, []string{"cpu"}) {
+			t.Errorf("mutating List's resources changed the store: %q", again[1].Resources)
+		}
+	})
+
+	t.Run("Create and replay return copies", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		in := store.Record{
+			ID: "j3", Command: []string{"echo"}, Resources: []string{"cpu"},
+			Status: job.StatusPending, IdempotencyKey: "k",
+		}
+		created, _, err := s.Create(in)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		created.Command[0] = "mutated"
+		created.Resources[0] = "gpu"
+
+		got, err := s.Get("j3")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if !slices.Equal(got.Command, []string{"echo"}) || !slices.Equal(got.Resources, []string{"cpu"}) {
+			t.Fatalf("mutating Create's result changed the store: %q %q", got.Command, got.Resources)
+		}
+
+		replayIn := in
+		replayIn.ID = "j3-replay" // a replay arrives with a fresh id, same key
+		replay, _, err := s.Create(replayIn)
+		if err != nil {
+			t.Fatalf("replay Create: %v", err)
+		}
+		replay.Command[0] = "mutated again"
+
+		got, err = s.Get("j3")
+		if err != nil {
+			t.Fatalf("Get after replay: %v", err)
+		}
+		if !slices.Equal(got.Command, []string{"echo"}) {
+			t.Fatalf("mutating the replay's result changed the store: %q", got.Command)
+		}
+	})
+
+	t.Run("Heartbeat copies the timestamp", func(t *testing.T) {
+		s := store.New(t.TempDir())
+		start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+		if err := s.Save(store.Record{
+			ID: "j4", Command: []string{"echo"}, Status: job.StatusRunning,
+			LastHeartbeat: &start,
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		beat := start.Add(time.Minute)
+		if err := s.Heartbeat("j4", beat); err != nil {
+			t.Fatalf("Heartbeat: %v", err)
+		}
+
+		got, err := s.Get("j4")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		*got.LastHeartbeat = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+		again, err := s.Get("j4")
+		if err != nil {
+			t.Fatalf("Get again: %v", err)
+		}
+		if !again.LastHeartbeat.Equal(beat) {
+			t.Fatalf("mutating Get's heartbeat pointer changed the store: %v", again.LastHeartbeat)
+		}
+	})
+}
