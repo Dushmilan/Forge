@@ -342,3 +342,38 @@ Template:
   auth or TLS on the debug port, no history. Writing "exposed, not
   interpreted" down is what keeps V10's profiling work from looking like a
   V9 omission.
+
+## V10 — Load testing + profiling
+
+- **Concept:** `testing.B` is a test whose assertion is a number: the harness
+  ramps `b.N` until the measurement is stable, so the benchmark body must do
+  one unit of work per iteration and nothing else. `b.ReportAllocs` and
+  `-benchmem` make allocations a first-class metric; `b.RunParallel` measures
+  contention rather than throughput; `-cpuprofile`/`-memprofile` plus
+  `go tool pprof` turn a number into a function and a line; `-gcflags=-m` is
+  the compiler explaining its own escape decisions.
+- **What I built:** five benchmark suites (queue churn, store create/save/
+  heartbeat, API admission and replay, worker lifecycle, and the pipeline
+  capstone as jobs/sec), a `Makefile` with `test`/`bench`/`profile`, a
+  scripted live capture, and one optimization: the store loads `jobs.json`
+  once and becomes its authoritative in-memory owner, still writing through
+  atomically. Before (`3d5c1a6`) → after (`b329f32`), `BenchmarkSave`:
+  n=100 `704870 → 308279` ns/op and `1440 → 415` allocs/op; n=1000
+  `7270793 → 3691056` ns/op and `14079 → 4020` allocs/op.
+  `BenchmarkHeartbeat` lost the same read half: n=1000
+  `7686128 → 3830745` ns/op, `14082 → 4019` allocs/op. The pipeline
+  capstone holds ~100 jobs/sec at every batch size.
+- **What surprised me:** the CPU profile convicted `load` at 47.43%
+  (`ReadFile` + `json.Unmarshal`) and `writeLocked` at 45.87%
+  (`MarshalIndent` + rename) — the whole-file I/O, not the key-index work I
+  had expected to be the cost. Escape analysis then reported nothing
+  removable: every heap site is language-forced or the owner's own state. The
+  win came from deleting a read, not from allocation tricks.
+- **Idiom worth remembering:** `b.ResetTimer` after one-file seeding. Building
+  the N-record fixture as a single `json.MarshalIndent` write is O(N), and
+  stopping the clock across it is what kept every number a measurement of the
+  operation instead of the fixture.
+- **Next time:** state what the profile left in place deliberately: `Create`
+  still scans the key index per admission, the JSON file is still the whole
+  database, and the snapshot owner is single-process by construction. V11
+  changes the ownership question, not the benchmark.

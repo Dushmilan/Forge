@@ -5,8 +5,8 @@ by building it. Each version (V0 → V11) introduces one set of core Go
 concepts: structs and interfaces, then HTTP, channels, `sync`, `context`,
 `container/heap`, `os/exec`, `slog`, pprof, and beyond.
 
-**Status:** V0–V9 are done, tagged `v0`–`v9`. Next up is V10 — load
-testing and profiling (`testing.B`, pprof, escape analysis).
+**Status:** V0–V10 are done, tagged `v0`–`v10`. Next up is V11 — horizontal
+scaling (distributed state, coordination).
 
 ## Quick start
 
@@ -356,6 +356,33 @@ listener has no authentication or TLS (bind it to localhost or a trusted
 network), and pprof is exposed, not interpreted — profiling-driven work is
 V10.
 
+## How it works (V10)
+
+V10 makes performance measurable, then moves one measured number:
+
+```sh
+make bench                 # testing.B suites: queue, store, API, worker, pipeline (jobs/sec)
+make profile               # -cpuprofile/-memprofile per suite, then `go tool pprof`
+scripts/profile-live.sh    # forge serve + bounded load + a 30s pprof capture
+```
+
+The profile convicted the store: every operation loaded and rewrote the whole
+`jobs.json` (`load` 47%, `writeLocked` 46% of store CPU). The one
+optimization: `store.New` reads the file once and the in-memory map is
+authoritative from then on; every mutation still marshals the whole view and
+atomically renames it. That removed the per-operation read+unmarshal —
+`BenchmarkSave` at n=1000 went 7.27ms → 3.69ms/op and 14 079 → 4 020
+allocs/op — while the write half, the key-index scan in `Create`, and the
+one-file database stay as V1–V6 built them.
+
+Pinned contract: a running instance is the owner and does not observe
+external post-construction edits to the file (two-instance sequential use
+and restart replay still work). Cross-instance visibility and ownership are
+V11's question, not a V10 promise.
+
+Benchmarks are measurements, not behavior tests: they live beside the tests,
+skip under `go test ./... -race`, and reproduce with `make bench`.
+
 ## The ladder
 
 | Ver | Theme                          | Go concepts introduced                          | Status |
@@ -370,7 +397,7 @@ V10.
 | V7  | Priority/resource scheduling   | `container/heap`, semaphores, interfaces         | ✅     |
 | V8  | Sandboxed execution            | `os/exec`, processes, signals, filesystem        | ✅     |
 | V9  | Observability                  | `slog`, `expvar`, `pprof`, metrics               | ✅     |
-| V10 | Load testing + profiling       | `testing.B`, pprof, escape analysis              | ⏳     |
+| V10 | Load testing + profiling       | `testing.B`, pprof, escape analysis              | ✅     |
 | V11 | Horizontal scaling             | distributed state, coordination                  | ⏳     |
 
 Versions are built strictly in order — no concept is pulled forward from a
@@ -382,17 +409,21 @@ later rung.
 Forge/
 ├── AGENTS.md              # rules for how this repo is built (TDD, the ladder)
 ├── go.mod                 # module github.com/Dushmilan/Forge
+├── Makefile               # test / bench / profile (V10)
 ├── cmd/forge/main.go      # CLI + `forge serve` front end
 ├── internal/
 │   ├── job/               # Job, Status, validation, JSON marshaling
 │   ├── executor/          # synchronous command execution
-│   ├── store/             # JSON file persistence (V1)
+│   ├── store/             # JSON file persistence (V1); snapshot owner (V10)
 │   ├── queue/             # channel + worker loop (V2)
 │   ├── worker/            # retries, backoff, timeouts, cancellation (V4)
 │   ├── recovery/          # startup reconciliation of orphaned records (V5)
 │   ├── resource/          # named capacity as counting semaphores (V7)
 │   ├── metrics/           # counters, gauges, duration summary (V9)
 │   └── api/               # HTTP handlers (V1, async since V2)
+├── scripts/
+│   └── profile-live.sh    # live pprof capture under load (V10)
+├── profiles/              # captured profiles, gitignored (V10)
 └── docs/
     ├── LEARNING.md        # one entry per version: what Go concept clicked
     └── versions/V0.md …   # spec for each version
