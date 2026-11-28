@@ -37,15 +37,16 @@ Template:
   machinery. And `os/exec` reports two different failures: `sh -c 'exit 3'` is
   a process that ran and failed, a missing binary never started at all. Keeping
   those distinct is what lets the exit code survive the trip.
-- **Idiom worth remembering:** Hand the seams in as parameters.
-  `run(args, stdout, stderr)` puts every side effect behind an argument, so the
-  testable core never touches the process and `main` only chooses exit codes.
-  Wrap with `%w` at the boundary and inspect with `errors.Is` at the decision;
-  a sentinel wrapped twice is still findable.
-- **Next time:** Reach for the table as soon as there is a second case. The
-  CLI's exit paths (usage, success, non-zero exit, invalid job) became one table
-  of inputs and wanted codes, and adding a case stopped meaning adding a test
-  function.
+- **Idiom worth remembering:** Hand the output seams in as parameters.
+  `run(args, stdout, stderr)` still executes the command, but tests can replace
+  the terminal with buffers; `main` stays the only layer that calls `os.Exit`.
+  Keep process termination in `main` and return exit codes from the testable
+  core. Wrap with `%w` at the boundary and inspect with `errors.Is` at the
+  decision; a sentinel wrapped twice is still findable.
+- **Next time:** Name the behavior before reaching for a table. The CLI's
+  usage, exit-code, and happy-path tests stayed separate because each pins a
+  different contract; a table earns its place when cases share the same
+  assertion.
 
 ## V1 — API + persistent jobs
 
@@ -64,17 +65,21 @@ Template:
 - **What I built:** `internal/store` (JSON file store), `internal/api`
   (POST /jobs runs synchronously and persists; GET /jobs/{id} reads it
   back), and a `forge serve` subcommand that hosts them until interrupted.
-- **What surprised me:** That the concurrency arrived before I wrote any.
-  `net/http` serves each request on its own goroutine, so the store needed a
-  mutex in V1, two versions before I typed `go` myself. And durability is two
-  lines: write a temp file beside the target, `os.Rename` over it. The rename
-  is atomic, so a crash at any instant leaves the old file or the new one,
-  never a torn one.
+- **What surprised me:** That the concurrency arrived before I added a
+  job-worker goroutine. `net/http` serves each request on its own goroutine, so
+  the store needed a mutex in V1. V1 already used one `go` statement to serve
+  HTTP and join it on shutdown; V2 was the first version that moved execution
+  off the request path. Atomic replacement took a few careful lines: write a
+  temp file beside the target, then `os.Rename` over it. Readers see either the
+  old complete file or the new complete file, not a half-written one. That
+  gives atomic visibility; without `fsync` on the file and directory, it does
+  not guarantee that an acknowledged write survives power loss.
 - **Idiom worth remembering:** `fs.ErrNotExist` means empty, not broken. A
   missing `jobs.json` on a fresh data dir is a first boot, not a corruption
   event, and treating it that way deletes a whole error path.
-  `signal.NotifyContext` turns Ctrl-C into a context the server already speaks,
-  so shutdown is a `return`, not a cleanup scramble.
+  `signal.NotifyContext` turns Ctrl-C into a context the server already speaks;
+  the shutdown path then calls `Shutdown`, closes the listener if needed, and
+  joins the serving goroutine before returning.
 - **Next time:** Pin the JSON contract before the handlers. Errors cross the
   boundary as strings and nothing else; deciding that first kept `api` from
   trying to carry Go `error` values across a boundary `errors.Is` cannot cross.

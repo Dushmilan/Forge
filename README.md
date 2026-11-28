@@ -453,8 +453,9 @@ Deliberately out of scope, recorded so they read as decisions:
 - **Fleet authentication/TLS.** The fleet port trusts its network; bind it
   accordingly.
 - **Restart-safe resource ownership.** The held-resources map is in-memory, so
-  a restart opens a bounded oversubscription window until in-flight leases
-  expire.
+  a restart can temporarily oversubscribe resources while old attempts keep
+  renewing; the window ends when those attempts finish, time out, or their
+  leases expire.
 
 Small fixes deferred from review:
 
