@@ -442,6 +442,30 @@ has no authentication or TLS: bind it to a trusted network. Keep
 Versions are built strictly in order — no concept is pulled forward from a
 later rung.
 
+## Known gaps and deferred work
+
+Deliberately out of scope, recorded so they read as decisions:
+
+- **Multi-writer store.** One server owns `jobs.json`; several servers over one
+  file need a new persistence design, not flags.
+- **Queue persistence.** Records live in `jobs.json`; the pending queue is
+  in-memory and rebuilt by startup recovery.
+- **Fleet authentication/TLS.** The fleet port trusts its network; bind it
+  accordingly.
+- **Restart-safe resource ownership.** The held-resources map is in-memory, so
+  a restart opens a bounded oversubscription window until in-flight leases
+  expire.
+
+Small fixes deferred from review:
+
+- `handleClaim` answers 500 when the claimer disconnects during resource
+  acquisition, where the long-poll contract wants a 204.
+- A non-positive `wait` value is not rejected.
+- `hold` has no defensive double-claim guard (unreachable while `Claim`
+  requires a pending record).
+- V10 benches: the worker bench asserts only the last job, `make bench` does
+  not pin `-p=1`, and `scripts/profile-live.sh` uses `mktemp -u`.
+
 ## Project layout
 
 ```
