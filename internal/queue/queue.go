@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/Dushmilan/Forge/internal/store"
 )
@@ -151,6 +152,83 @@ func (q *Queue) pop() (store.Record, bool) {
 }
 
 /*
+Next hands out the best record that is takeable now and parks when none is.
+
+V11 gave pending records a ReadyAt: a record requeued after a failed attempt
+is still queued but must not run until its backoff elapses. That makes "the
+heap root" and "the next runnable record" different questions — a heap
+ordered by priority cannot answer the second — so this scans the pending set
+(fewer than Capacity entries) instead of keeping a second index with its own
+invariants.
+
+Parking is a three-arm select on purpose: ctx.Done is shutdown, notify is a
+producer or peer handing over work, and the timer is the clock making the
+earliest future record takeable. Sleeping on any one of them alone would
+either miss records or spin.
+*/
+func (q *Queue) Next(ctx context.Context) (store.Record, bool) {
+	for {
+		best := -1
+		var earliest time.Time
+		future := false
+
+		q.mu.Lock()
+		now := time.Now()
+		for i, it := range q.pending {
+			if it.rec.ReadyAt != nil && it.rec.ReadyAt.After(now) {
+				if !future || it.rec.ReadyAt.Before(earliest) {
+					earliest = *it.rec.ReadyAt
+				}
+				future = true
+				continue
+			}
+			if best < 0 || q.pending.Less(i, best) {
+				best = i
+			}
+		}
+		if best >= 0 {
+			it := heap.Remove(&q.pending, best).(item)
+
+			// Same handshake as pop: the record stops pending, so its slot
+			// token returns, and peers wake if takeable work remains.
+			q.slots <- struct{}{}
+			if len(q.pending) > 0 {
+				select {
+				case q.notify <- struct{}{}:
+				default:
+				}
+			}
+			q.mu.Unlock()
+			return it.rec, true
+		}
+		q.mu.Unlock()
+
+		if !future {
+			// Nothing pending at all: sleep like the V2 channel receive,
+			// until a producer signals or shutdown arrives.
+			select {
+			case <-ctx.Done():
+				return store.Record{}, false
+			case <-q.notify:
+				continue
+			}
+		}
+
+		// Only not-yet-ready records remain: sleep until the earliest
+		// ReadyAt, or until a producer changes the set underneath us.
+		timer := time.NewTimer(time.Until(earliest))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return store.Record{}, false
+		case <-q.notify:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+/*
 Run drains the queue across a pool of worker goroutines and blocks until
 every worker has returned.
 
@@ -175,25 +253,20 @@ func (q *Queue) Run(ctx context.Context, workers int, handler func(context.Conte
 }
 
 /*
-work is one worker goroutine's lifecycle: take the best pending record, run
-handler to completion, then take another. It blocks on notify only when the
-heap is empty, and the select there is what lets shutdown reach a worker that
-is waiting rather than working.
+work is one worker goroutine's lifecycle: take the best takeable record, run
+handler to completion, then take another. Next parks on ctx.Done, notify, or
+the clock when nothing is takeable, and the re-check below is what lets
+shutdown reach a worker that was woken at the same moment.
 */
 func (q *Queue) work(ctx context.Context, handler func(context.Context, store.Record)) {
 	for {
-		rec, ok := q.pop()
+		rec, ok := q.Next(ctx)
 		if !ok {
-			select {
-			case <-ctx.Done():
-				return
-			case <-q.notify:
-				continue
-			}
+			return
 		}
 		/*
 			Cancellation can race the delivery — the worker may have already
-			popped when ctx ended — so it re-checks before dispatching, or a
+			taken when ctx ended — so it re-checks before dispatching, or a
 			record could start running after shutdown. This is V2's rule,
 			unchanged: cancellation always wins over delivery.
 		*/
