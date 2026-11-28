@@ -98,6 +98,135 @@ func TestRecoverFailsLoudlyOnCorruptStore(t *testing.T) {
 }
 
 /*
+TestSweepExpiresStaleLease pins the live-recovery contract: a running record
+whose heartbeat is older than the TTL is presumed dead, and expiry must both
+requeue it with the server-side backoff and bump the fence so the dead
+worker's late writes are rejected (the lease-owner clearing is the fence
+invariant, and the token bump is what makes it hold).
+*/
+func TestSweepExpiresStaleLease(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	st := store.New(t.TempDir())
+	seed(t, st, store.Record{ID: "stale", Status: job.StatusPending})
+	// Claim stamps LastHeartbeat with its own now; backdating that argument
+	// is how the test builds a lease without sleeping.
+	if _, err := st.Claim("stale", "worker-1", now.Add(-11*time.Second)); err != nil {
+		t.Fatalf("Claim() error: %v", err)
+	}
+
+	cfg := recovery.Config{MaxAttempts: 3, LeaseTTL: 10 * time.Second, Backoff: 100 * time.Millisecond, Fleet: true}
+	expired, err := recovery.Sweep(st, cfg, now)
+	if err != nil {
+		t.Fatalf("Sweep() error: %v", err)
+	}
+	if len(expired) != 1 || expired[0].ID != "stale" {
+		t.Fatalf("expired = %+v, want exactly the stale record", expired)
+	}
+
+	rec, _ := st.Get("stale")
+	if rec.Status != job.StatusPending {
+		t.Errorf("status = %v, want pending", rec.Status)
+	}
+	if rec.ReadyAt == nil || !rec.ReadyAt.Equal(now.Add(100*time.Millisecond)) {
+		t.Errorf("ReadyAt = %v, want now+100ms", rec.ReadyAt)
+	}
+	if rec.LeaseToken != 2 {
+		t.Errorf("LeaseToken = %d, want 2 — expiry must bump the fence", rec.LeaseToken)
+	}
+	if rec.LeaseOwner != "" {
+		t.Errorf("LeaseOwner = %q, want empty — a pending record must never carry a lease", rec.LeaseOwner)
+	}
+}
+
+/*
+TestSweepFailsExhaustedLease pins the budget's end: a stale lease with no
+attempts left fails instead of being requeued, so a job that kills its
+worker every time cannot circulate through the fleet forever.
+*/
+func TestSweepFailsExhaustedLease(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	st := store.New(t.TempDir())
+	seed(t, st, store.Record{ID: "spent", Status: job.StatusPending, Attempts: 2})
+	// Claim increments Attempts to 3, the configured budget.
+	if _, err := st.Claim("spent", "worker-1", now.Add(-11*time.Second)); err != nil {
+		t.Fatalf("Claim() error: %v", err)
+	}
+
+	cfg := recovery.Config{MaxAttempts: 3, LeaseTTL: 10 * time.Second, Backoff: 100 * time.Millisecond, Fleet: true}
+	if _, err := recovery.Sweep(st, cfg, now); err != nil {
+		t.Fatalf("Sweep() error: %v", err)
+	}
+
+	rec, _ := st.Get("spent")
+	if rec.Status != job.StatusFailed {
+		t.Errorf("status = %v, want failed", rec.Status)
+	}
+	if rec.ReadyAt != nil {
+		t.Errorf("ReadyAt = %v, want nil", rec.ReadyAt)
+	}
+	if rec.LeaseOwner != "" {
+		t.Errorf("LeaseOwner = %q, want empty", rec.LeaseOwner)
+	}
+}
+
+/*
+TestSweepIgnoresFreshAndPendingRecords pins the sweep's narrow eye: it only
+touches stale running leases. A fresh heartbeat means the worker is alive,
+and a pending record has no lease to expire — sweeping either would break
+the exact fence the TTL exists to enforce.
+*/
+func TestSweepIgnoresFreshAndPendingRecords(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	st := store.New(t.TempDir())
+	seed(t, st, store.Record{ID: "fresh", Status: job.StatusPending}, store.Record{ID: "waiting", Status: job.StatusPending})
+	if _, err := st.Claim("fresh", "worker-1", now.Add(-9*time.Second)); err != nil {
+		t.Fatalf("Claim() error: %v", err)
+	}
+
+	cfg := recovery.Config{MaxAttempts: 3, LeaseTTL: 10 * time.Second, Backoff: 100 * time.Millisecond, Fleet: true}
+	expired, err := recovery.Sweep(st, cfg, now)
+	if err != nil {
+		t.Fatalf("Sweep() error: %v", err)
+	}
+	if len(expired) != 0 {
+		t.Fatalf("expired = %+v, want none", expired)
+	}
+
+	fresh, _ := st.Get("fresh")
+	if fresh.Status != job.StatusRunning {
+		t.Errorf("fresh status = %v, want running", fresh.Status)
+	}
+	waiting, _ := st.Get("waiting")
+	if waiting.Status != job.StatusPending || waiting.LeaseOwner != "" {
+		t.Errorf("waiting = %+v, want untouched pending", waiting)
+	}
+}
+
+/*
+TestRecoverLeavesRunningAloneWithFleet pins the fleet-aware boot rule: with
+remote workers in play, a running record is no longer an orphan by
+definition — some worker may still hold a live lease — so boot recovery
+leaves it to the TTL sweep. The non-fleet path keeps V5's behavior, which
+TestRecoverRepairsOrphans still pins.
+*/
+func TestRecoverLeavesRunningAloneWithFleet(t *testing.T) {
+	st := store.New(t.TempDir())
+	seed(t, st, store.Record{ID: "remote", Status: job.StatusRunning, Attempts: 1})
+
+	got, err := recovery.Recover(st, recovery.Config{MaxAttempts: 3, Fleet: true})
+	if err != nil {
+		t.Fatalf("Recover() error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("requeue = %+v, want none — a remote lease is not an orphan", got)
+	}
+	rec, _ := st.Get("remote")
+	if rec.Status != job.StatusRunning {
+		t.Errorf("status = %v, want running", rec.Status)
+	}
+}
+
+/*
 TestRecoverPreservesHeartbeatOnRequeue pins the field-ownership rule through
 recovery: the crash timestamp stays on the requeued record as evidence of
 when the previous process last saw it alive.
