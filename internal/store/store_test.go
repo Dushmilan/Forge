@@ -907,3 +907,118 @@ func TestStoreIsolatesCallersFromSnapshot(t *testing.T) {
 		}
 	})
 }
+
+// TestClaimTakesPendingRecord pins the lease identity a claim stamps: the
+// attempt is counted where the budget lives, the token starts at 1, and the
+// owner is recorded. The mutation probe pins isolation: a slice is a header,
+// so the returned record must be a deep copy, not a view of the owner's map.
+func TestClaimTakesPendingRecord(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	got, err := s.Claim("j1", "w-1", now)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if got.Status != job.StatusRunning || got.Attempts != 1 {
+		t.Fatalf("claim status/attempts = %s/%d, want running/1", got.Status, got.Attempts)
+	}
+	if got.LeaseToken != 1 || got.LeaseOwner != "w-1" {
+		t.Fatalf("lease = %d/%q, want 1/\"w-1\"", got.LeaseToken, got.LeaseOwner)
+	}
+	if got.LastHeartbeat == nil || !got.LastHeartbeat.Equal(now) {
+		t.Fatalf("LastHeartbeat = %v, want %v", got.LastHeartbeat, now)
+	}
+
+	got.Command[0] = "evil"
+	again, err := s.Get("j1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if again.Command[0] != "true" {
+		t.Fatal("Claim returned a record aliasing the store's command slice")
+	}
+}
+
+// TestClaimRejectsNonPendingRecord pins pending-only admission: a running or
+// terminal record cannot be claimed, and a refused claim changes nothing.
+func TestClaimRejectsNonPendingRecord(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("first Claim: %v", err)
+	}
+
+	if _, err := s.Claim("j1", "w-2", now); err == nil {
+		t.Fatal("second Claim succeeded on a running record")
+	}
+	got, err := s.Get("j1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.LeaseToken != 1 || got.LeaseOwner != "w-1" || got.Attempts != 1 {
+		t.Fatalf("refused claim mutated the record: %+v", got)
+	}
+}
+
+// TestClaimSurvivesRestart pins the reason the token is persisted: a fresh
+// Store constructed after a restart still sees the lease it never issued, so a
+// remote worker's heartbeat can still be fenced against it.
+func TestClaimSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := store.New(dir).Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := store.New(dir).Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	got, err := store.New(dir).Get("j1")
+	if err != nil {
+		t.Fatalf("Get after restart: %v", err)
+	}
+	if got.Status != job.StatusRunning || got.LeaseToken != 1 || got.LeaseOwner != "w-1" {
+		t.Fatalf("after restart = %s/%d/%q, want running/1/\"w-1\"", got.Status, got.LeaseToken, got.LeaseOwner)
+	}
+}
+
+// TestSavePreservesLeaseFields pins field ownership: Save carries whole
+// records from workers and recovery, so a stale copy must never rewrite the
+// lease the store itself issued — the whole fence depends on it.
+func TestSavePreservesLeaseFields(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	claimed, err := s.Claim("j1", "w-1", now)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	evil := claimed
+	evil.LeaseToken = 99
+	evil.LeaseOwner = "evil"
+	evil.LastHeartbeat = nil
+	if err := s.Save(evil); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, err := s.Get("j1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.LeaseToken != 1 || got.LeaseOwner != "w-1" {
+		t.Fatalf("Save rewrote the lease: token %d owner %q", got.LeaseToken, got.LeaseOwner)
+	}
+	if got.LastHeartbeat == nil || !got.LastHeartbeat.Equal(now) {
+		t.Fatalf("Save rewrote the heartbeat: %v", got.LastHeartbeat)
+	}
+}

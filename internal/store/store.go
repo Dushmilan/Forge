@@ -7,8 +7,13 @@
 // V10 makes the Store a snapshot owner: New reads jobs.json once and the
 // in-memory map is authoritative from then on; the file is durability, not
 // the source of truth. An external writer that edits the file behind a
-// running instance is invisible — Forge is a single-owner process until
-// V11's distributed state.
+// running instance is invisible — Forge is a single-owner process.
+//
+// V11 keeps that one-owner pin and enforces it at the edges: execution may
+// span many worker processes, but only this process writes jobs.json. Leases
+// (token, owner, heartbeat age) let it hand execution out without ever
+// sharing the file. Multiple writers of jobs.json remain a future version,
+// not this one.
 package store
 
 import (
@@ -36,6 +41,12 @@ var ErrNotFound = errors.New("store: not found")
 // longer running: the caller's tick arrived after the job ended. It is a
 // sentinel because "stop heartbeating" is a normal outcome, not a failure.
 var ErrNotRunning = errors.New("store: job not running")
+
+// ErrLeaseLost reports that a lease-scoped write lost its fence: the token the
+// caller presented is not the record's current token, so someone else owns the
+// attempt now. Sentinels let the remote worker distinguish "you were fenced
+// out, abandon the attempt" (409) from a real failure.
+var ErrLeaseLost = errors.New("store: lease token rejected")
 
 // Record is a Job's persisted life story: what was asked for, where it ended
 // up, and what came back. Err is a string (not error) because it must
@@ -70,6 +81,17 @@ type Record struct {
 	*/
 	Priority  job.Priority `json:"priority,omitempty"`
 	Resources []string     `json:"resources,omitempty"`
+	/*
+		Lease identity, V11: present only while a fleet executes the job. A
+		monotonic token is the fence — every later lease state bumps it, so
+		any write presenting an older token is rejected even if it arrives
+		late or doubly. All three are omitempty so V10 files stay
+		byte-identical, and insertLocked keeps them store-owned: a stale
+		whole-record Save must never rewrite the lease the store issued.
+	*/
+	LeaseToken int64      `json:"lease_token,omitempty"`
+	LeaseOwner string     `json:"lease_owner,omitempty"`
+	ReadyAt    *time.Time `json:"ready_at,omitempty"`
 }
 
 /*
@@ -86,6 +108,10 @@ func cloneRecord(r Record) Record {
 	if r.LastHeartbeat != nil {
 		at := *r.LastHeartbeat
 		r.LastHeartbeat = &at
+	}
+	if r.ReadyAt != nil {
+		at := *r.ReadyAt
+		r.ReadyAt = &at
 	}
 	return r
 }
@@ -278,11 +304,18 @@ func (s *Store) insertLocked(m map[string]Record, r Record) error {
 			stale snapshot that predates the heartbeat or the key would
 			otherwise erase liveness or identity, and one that predates
 			admission would silently demote a high-priority job to normal.
+			The lease fields are the V11 addition: claimed state is written
+			only by Claim/Touch/Finish/Expire, so a legal same→same Save from
+			a stale worker copy cannot revert a lease or make a requeued
+			record look owned.
 		*/
 		r.LastHeartbeat = cur.LastHeartbeat
 		r.IdempotencyKey = cur.IdempotencyKey
 		r.Priority = cur.Priority
 		r.Resources = cur.Resources
+		r.LeaseToken = cur.LeaseToken
+		r.LeaseOwner = cur.LeaseOwner
+		r.ReadyAt = cur.ReadyAt
 	}
 	m[r.ID] = r
 	return s.writeLocked(m)
@@ -307,6 +340,46 @@ func (s *Store) writeLocked(m map[string]Record) error {
 		return fmt.Errorf("store: rename: %w", err)
 	}
 	return nil
+}
+
+/*
+Claim admits one pending record to one worker and stamps its lease identity.
+It is the only way a record becomes running in V11: the attempt is counted
+here because the retry budget is server-owned, the token is bumped per claim
+(a monotonic fence — any older token is dead the moment another claim lands),
+and the owner is recorded so expiry knows whose silence to judge.
+
+The pending check, the mutation and the write share s.mu, so two racing
+workers cannot both observe "pending" and both win: the loser sees running
+and is refused. The mutation happens on a local copy; a refused claim leaves
+the stored record untouched.
+*/
+func (s *Store) Claim(id, owner string, now time.Time) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.loadErr != nil {
+		return Record{}, s.loadErr
+	}
+	m := s.records
+	cur, ok := m[id]
+	if !ok {
+		return Record{}, fmt.Errorf("store: job %q: %w", id, ErrNotFound)
+	}
+	if cur.Status != job.StatusPending {
+		return Record{}, fmt.Errorf("store: job %q is %s: %w", id, cur.Status, job.ErrInvalidTransition)
+	}
+	cur.Status = job.StatusRunning
+	cur.Attempts++
+	cur.LastHeartbeat = &now
+	cur.LeaseToken++
+	cur.LeaseOwner = owner
+	cur.ReadyAt = nil
+	m[id] = cur
+	if err := s.writeLocked(m); err != nil {
+		return Record{}, err
+	}
+	return cloneRecord(cur), nil
 }
 
 /*
