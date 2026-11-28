@@ -702,3 +702,54 @@ func TestUnknownPriorityInFileFails(t *testing.T) {
 		t.Fatal("Get(corrupt priority) = nil error, want a decode error")
 	}
 }
+
+/*
+TestStoreIsSnapshotOwnerAfterConstruction pins V10's redefined contract: an
+instance reads jobs.json once, at New, and is authoritative from then on. An
+external writer that edits the file afterwards is invisible — Forge is a
+single-owner process until V11.
+*/
+func TestStoreIsSnapshotOwnerAfterConstruction(t *testing.T) {
+	dir := t.TempDir()
+	s := store.New(dir) // no file yet: the snapshot is an empty store
+
+	ext := `{"ext": {"id": "ext", "command": ["true"], "status": "pending"}}`
+	if err := os.WriteFile(filepath.Join(dir, "jobs.json"), []byte(ext), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Get("ext"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Get after external edit = %v, want ErrNotFound (snapshot owner)", err)
+	}
+	if got, err := s.List(); err != nil || len(got) != 0 {
+		t.Errorf("List after external edit = %v, %v; want an empty snapshot", got, err)
+	}
+}
+
+/*
+TestSnapshotOwnerWritesOverExternalEdits pins the write half: a mutation
+persists the owner's whole view, so an external record does not survive it.
+*/
+func TestSnapshotOwnerWritesOverExternalEdits(t *testing.T) {
+	dir := t.TempDir()
+	s := store.New(dir)
+
+	ext := `{"ext": {"id": "ext", "command": ["true"], "status": "pending"}}`
+	if err := os.WriteFile(filepath.Join(dir, "jobs.json"), []byte(ext), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(store.Record{ID: "mine", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := os.ReadFile(filepath.Join(dir, "jobs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), `"ext"`) {
+		t.Error(`external record "ext" survived an owner write; memory is supposed to be authoritative`)
+	}
+	if !strings.Contains(string(body), `"mine"`) {
+		t.Error(`owner record "mine" missing from the file`)
+	}
+}

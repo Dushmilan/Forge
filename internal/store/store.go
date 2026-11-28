@@ -3,6 +3,12 @@
 // V1 storage is deliberately dumb: one file, one mutex, atomic renames.
 // Databases and concurrent-writer stories belong to later versions — the
 // ladder pulls them in when a real need does.
+//
+// V10 makes the Store a snapshot owner: New reads jobs.json once and the
+// in-memory map is authoritative from then on; the file is durability, not
+// the source of truth. An external writer that edits the file behind a
+// running instance is invisible — Forge is a single-owner process until
+// V11's distributed state.
 package store
 
 import (
@@ -71,13 +77,26 @@ type Record struct {
 type Store struct {
 	mu  sync.Mutex
 	dir string
+	// records is the owner's authoritative view, loaded once by New.
+	records map[string]Record
+	// loadErr is sticky: a file that could not be read at construction must
+	// fail every operation rather than be overwritten by a later write.
+	loadErr error
 }
 
-// New returns a Store rooted at dir. It does not touch the disk yet — a
-// missing directory is created on first Save, and a missing file reads as
-// an empty store, so constructing a Store can never fail.
+// New returns a Store rooted at dir. It loads jobs.json eagerly, once: the
+// file may not exist (an empty store is the honest answer) and constructing
+// can still never fail, but an unreadable or corrupt file is remembered in
+// loadErr and fails every operation instead of being silently overwritten.
 func New(dir string) *Store {
-	return &Store{dir: dir}
+	s := &Store{dir: dir}
+	m, err := s.load()
+	if err != nil {
+		s.loadErr = err
+		return s
+	}
+	s.records = m
+	return s
 }
 
 // path is the one file this Store owns.
@@ -113,12 +132,12 @@ func (s *Store) load() (map[string]Record, error) {
 	return m, nil
 }
 
-// Save merges r into the file.
+// Save merges r into the store's in-memory view and persists it.
 //
 // The mutex serializes the whole read-modify-write: net/http runs each
 // request on its own goroutine, so two concurrent Saves would each read the
-// old map and the loser's record would vanish. This is data-race
-// correctness, not an early taste of V3's worker concurrency.
+// same old map and the loser's record would vanish. The read half now runs
+// against memory — the file is written for durability, not re-read here.
 //
 // The write is atomic on POSIX: marshal to jobs.json.tmp, then rename over
 // the destination. A crash mid-write leaves the old file intact instead of
@@ -127,13 +146,13 @@ func (s *Store) Save(r Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.loadErr != nil {
+		return s.loadErr
+	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return fmt.Errorf("store: create %s: %w", s.dir, err)
 	}
-	m, err := s.load()
-	if err != nil {
-		return err
-	}
+	m := s.records
 	/*
 		Save is the update path. A new keyed record must go through Create,
 		or it would bypass the uniqueness check and quietly duplicate a key.
@@ -153,20 +172,21 @@ update path for records that already exist.
 
 The check and the insert share s.mu, so two concurrent duplicates cannot both
 observe "key absent" and both write: the loser sees the winner's record. The
-index is derived from the loaded map rather than stored beside it, which keeps
-jobs.json a single atomic write at the cost of an O(n) scan per keyed submit.
+index is derived from the in-memory map rather than stored beside it, which
+keeps the owner's view a single source of truth at the cost of an O(n) scan
+per keyed submit — a later candidate, not V10's target.
 */
 func (s *Store) Create(r Record) (Record, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.loadErr != nil {
+		return Record{}, false, s.loadErr
+	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return Record{}, false, fmt.Errorf("store: create %s: %w", s.dir, err)
 	}
-	m, err := s.load()
-	if err != nil {
-		return Record{}, false, err
-	}
+	m := s.records
 	/*
 		Create never updates: an id that already exists is a caller bug, and
 		overwriting it here would let a keyed admission silently replace a
@@ -212,15 +232,18 @@ func keyIndex(m map[string]Record) (map[string]string, error) {
 }
 
 /*
-insertLocked validates and stores r, then writes once. Save and Create both
-funnel through here so the state machine and the field-ownership rules exist
-in exactly one place.
+insertLocked validates and stores r in the owner's map, then writes once.
+Save and Create both funnel through here so the state machine and the
+field-ownership rules exist in exactly one place.
 
 The state machine is checked where the transition becomes durable: the stored
 record is read inside the same critical section as the write, so no caller can
 slip a different status in between validation and persistence. A record that
 does not exist yet is a seed, not a transition — V1's tests and direct test
 setup save terminal records first.
+
+There is no rollback: a failed write leaves the change in memory, and the
+next successful write persists it — memory is the owner's truth.
 */
 func (s *Store) insertLocked(m map[string]Record, r Record) error {
 	if cur, ok := m[r.ID]; ok {
@@ -274,10 +297,10 @@ func (s *Store) Heartbeat(id string, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m, err := s.load()
-	if err != nil {
-		return err
+	if s.loadErr != nil {
+		return s.loadErr
 	}
+	m := s.records
 	r, ok := m[id]
 	if !ok {
 		return fmt.Errorf("store: job %q: %w", id, ErrNotFound)
@@ -298,10 +321,10 @@ func (s *Store) List() ([]Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m, err := s.load()
-	if err != nil {
-		return nil, err
+	if s.loadErr != nil {
+		return nil, s.loadErr
 	}
+	m := s.records
 	out := make([]Record, 0, len(m))
 	for _, r := range m {
 		out = append(out, r)
@@ -315,11 +338,10 @@ func (s *Store) Get(id string) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m, err := s.load()
-	if err != nil {
-		return Record{}, err
+	if s.loadErr != nil {
+		return Record{}, s.loadErr
 	}
-	r, ok := m[id]
+	r, ok := s.records[id]
 	if !ok {
 		return Record{}, fmt.Errorf("store: job %q: %w", id, ErrNotFound)
 	}
