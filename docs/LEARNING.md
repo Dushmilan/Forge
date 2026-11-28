@@ -377,3 +377,41 @@ Template:
   still scans the key index per admission, the JSON file is still the whole
   database, and the snapshot owner is single-process by construction. V11
   changes the ownership question, not the benchmark.
+
+## V11 — Horizontal scaling: a worker fleet over HTTP
+
+- **Concept:** a lease is truth moved to a token: the store bumps a
+  per-record `LeaseToken` inside the same critical section that changes the
+  record's status, so a write is legal only if it presents the current
+  token — fencing, not trust. `context.WithTimeout` on a long-poll turns a
+  wait budget into an HTTP deadline; a heartbeat's 409 is cancellation
+  crossing a process boundary; a ticker turns TTL expiry into live recovery.
+- **What I built:** `POST /claim` (long-poll with `ReadyAt` parking at the
+  one shared `Queue.Next` seam), `POST /heartbeat`, `POST /complete`; store
+  `Claim`/`Touch`/`Finish`/`Expire`/`CancelLease` with `ErrLeaseLost`; a
+  fleet-gated sweeper behind `-lease-ttl`; the fleet on its own
+  `-fleet-addr` listener; and `forge worker`, a stateless client that runs
+  one attempt per claim through the sandbox. The loopback capstone
+  (`BenchmarkFleetRoundTrip`) puts the whole claim → run → heartbeat →
+  complete round trip at ~7.1ms/op and 5 928 allocs/op, store writes
+  included.
+- **What surprised me:** the cancelled-record poison loop. If an aborted
+  claim re-pushed whatever it had popped, a record cancelled while queued
+  would be popped, refused by `Claim` with a transition error, re-pushed,
+  popped again — a hot loop nothing would catch unless a test asserted the
+  depth stays zero. The fix is doctrine, not cleverness: re-push only when
+  a fresh `Get` still says pending, because a cancelled record must never
+  return to the queue. Second surprise: the fence error in `/complete` must
+  NOT release resources — by then the lease may belong to a new owner, and
+  capacity is matched by token, not by record ID.
+- **Idiom worth remembering:** delete-then-call for exactly-once release.
+  `Release` deletes the held entry under the mutex, then calls the release
+  closure outside it, so concurrent releases cannot double-release or hold
+  the lock across a closure, and a stale completion releasing nothing is a
+  no-op instead of a bug.
+- **Next time:** say the honest omissions out loud: no multi-writer store
+  (several servers over one file), no queue persistence (`jobs.json` holds
+  records, the queue does not), no fleet auth or TLS. A server restart also
+  forgets the held-resources map — a bounded oversubscription window until
+  in-flight leases expire — while the persisted token keeps remote leases
+  valid across the restart.

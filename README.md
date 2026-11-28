@@ -5,8 +5,7 @@ by building it. Each version (V0 → V11) introduces one set of core Go
 concepts: structs and interfaces, then HTTP, channels, `sync`, `context`,
 `container/heap`, `os/exec`, `slog`, pprof, and beyond.
 
-**Status:** V0–V10 are done, tagged `v0`–`v10`. Next up is V11 — horizontal
-scaling (distributed state, coordination).
+**Status:** V0–V11 are done, tagged `v0`–`v11`. The ladder is complete.
 
 ## Quick start
 
@@ -383,6 +382,46 @@ V11's question, not a V10 promise.
 Benchmarks are measurements, not behavior tests: they live beside the tests,
 skip under `go test ./... -race`, and reproduce with `make bench`.
 
+## How it works (V11)
+
+V11 moves execution off the owning process while keeping one owner of truth:
+
+```sh
+./forge serve -addr :8080 -data ./data -fleet-addr 127.0.0.1:9091 -lease-ttl 10s
+./forge worker -server http://127.0.0.1:9091 -id w1 -take 2 \
+  -job-timeout 30s -heartbeat 1s
+```
+
+`-fleet-addr` is off by default. When set, the server hosts three endpoints
+on their own listener — never on the job API port:
+
+- `POST /claim?wait=1s` — long-polls the queue, takes the record's resources
+  from the server's pool, claims it in the store (attempts++, `running`,
+  `lease_token`++, `lease_owner`), and answers with the record and its token.
+  `ready_at` parking happens at the shared queue seam, so a local pool
+  worker cannot bypass backoff either.
+- `POST /heartbeat` — `{id, token}`; the server stamps its own clock, so
+  worker clock skew cannot corrupt a lease.
+- `POST /complete` — `{id, token, exit_code, stdout, stderr, error}`; the
+  server adjudicates the persisted retry budget and schedules `ready_at`
+  with the same doubling backoff the in-process worker used.
+
+Workers run one attempt per claim through the V8 sandbox, honor
+`-job-timeout`, heartbeat every `-heartbeat`, and kill the attempt when the
+server answers 409: the lease was expired or cancelled. The server sweeps
+once per `-lease-ttl`/2: a running record silent for `-lease-ttl` is expired
+— token bumped, owner cleared, requeued with backoff, or failed when its
+budget is spent — so a dead worker's job runs again and the zombie's late
+writes die at the fence.
+
+Pinned semantics: at-least-once delivery, fenced by the token; the server is
+the only writer of `jobs.json` (V10's pin, now enforced rather than assumed);
+the local pool and the fleet drain the same queue; lease fields are
+omitempty, so pre-V11 files load byte-identically. A multi-writer store —
+several servers sharing one file — is deliberately not V11. The fleet port
+has no authentication or TLS: bind it to a trusted network. Keep
+`-lease-ttl` at three times or more of every worker's heartbeat.
+
 ## The ladder
 
 | Ver | Theme                          | Go concepts introduced                          | Status |
@@ -398,7 +437,7 @@ skip under `go test ./... -race`, and reproduce with `make bench`.
 | V8  | Sandboxed execution            | `os/exec`, processes, signals, filesystem        | ✅     |
 | V9  | Observability                  | `slog`, `expvar`, `pprof`, metrics               | ✅     |
 | V10 | Load testing + profiling       | `testing.B`, pprof, escape analysis              | ✅     |
-| V11 | Horizontal scaling             | distributed state, coordination                  | ⏳     |
+| V11 | Horizontal scaling             | distributed state, coordination                  | ✅     |
 
 Versions are built strictly in order — no concept is pulled forward from a
 later rung.
@@ -410,7 +449,7 @@ Forge/
 ├── AGENTS.md              # rules for how this repo is built (TDD, the ladder)
 ├── go.mod                 # module github.com/Dushmilan/Forge
 ├── Makefile               # test / bench / profile (V10)
-├── cmd/forge/main.go      # CLI + `forge serve` front end
+├── cmd/forge/main.go      # CLI + `forge serve` + `forge worker` front end
 ├── internal/
 │   ├── job/               # Job, Status, validation, JSON marshaling
 │   ├── executor/          # synchronous command execution
@@ -420,6 +459,7 @@ Forge/
 │   ├── recovery/          # startup reconciliation of orphaned records (V5)
 │   ├── resource/          # named capacity as counting semaphores (V7)
 │   ├── metrics/           # counters, gauges, duration summary (V9)
+│   ├── fleet/             # claim/heartbeat/complete over HTTP; worker client (V11)
 │   └── api/               # HTTP handlers (V1, async since V2)
 ├── scripts/
 │   └── profile-live.sh    # live pprof capture under load (V10)
