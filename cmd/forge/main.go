@@ -63,6 +63,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runServe(ctx, args[1:], stdout, stderr)
 	}
 
+	/*
+		The worker subcommand mirrors serve's dispatch: recognized by name
+		before the arguments are treated as a command, so `forge worker`
+		polls a fleet server instead of trying to execute a program named
+		"worker". It shares the same signal-to-context translation.
+	*/
+	if len(args) > 0 && args[0] == "worker" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runWorker(ctx, args[1:], stdout, stderr)
+	}
+
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: forge <command> [args...]")
 		return 2
@@ -84,6 +96,74 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprint(stdout, res.Stdout)
+	return 0
+}
+
+/*
+runWorker parses worker flags and runs a fleet client until ctx is
+cancelled. It owns only connection settings and an executor: everything
+about state — attempts, retries, cancellation — lives on the server, so the
+worker process is deliberately stateless across restarts.
+*/
+func runWorker(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", "", "fleet server base URL (required)")
+	id := fs.String("id", "", "worker identity sent with every claim (default: hostname)")
+	take := fs.Int("take", 1, "concurrent attempts")
+	timeout := fs.Duration("job-timeout", 30*time.Second, "per-attempt deadline")
+	heartbeat := fs.Duration("heartbeat", time.Second, "how often a running attempt renews its lease")
+	if err := fs.Parse(args); err != nil {
+		return 2 // flag misuse is a usage error, same contract as runServe
+	}
+	if *server == "" {
+		fmt.Fprintln(stderr, "worker: -server is required")
+		return 2
+	}
+	/*
+		Zero or negative values are refused up front: a worker with no take
+		width would claim nothing, and a non-positive timeout or heartbeat
+		would mint a lease that expires as fast as it is granted.
+	*/
+	if *take <= 0 {
+		fmt.Fprintln(stderr, "worker: -take must be > 0")
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(stderr, "worker: -job-timeout must be > 0")
+		return 2
+	}
+	if *heartbeat <= 0 {
+		fmt.Fprintln(stderr, "worker: -heartbeat must be > 0")
+		return 2
+	}
+
+	workerID := *id
+	if workerID == "" {
+		// The hostname is the natural default: ops already know machines by it.
+		if host, err := os.Hostname(); err == nil {
+			workerID = host
+		} else {
+			workerID = "worker"
+		}
+	}
+
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+	client := fleet.NewClient(*server, workerID, fleet.ClientConfig{
+		Take:      *take,
+		Timeout:   *timeout,
+		Heartbeat: *heartbeat,
+		// The zero value is a working sandboxed executor rooted under the
+		// system temp dir — the same default the CLI path relies on.
+		Exec: executor.Executor{},
+		Log:  logger,
+	})
+	fmt.Fprintf(stdout, "worker %s polling %s\n", workerID, *server)
+
+	if err := client.Run(ctx); err != nil {
+		fmt.Fprintf(stderr, "worker: %v\n", err)
+		return 1
+	}
 	return 0
 }
 

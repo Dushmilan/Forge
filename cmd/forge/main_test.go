@@ -1455,3 +1455,36 @@ func TestRunServeFleetListenerSpeaksTheFleetProtocol(t *testing.T) {
 		t.Fatal("runServe did not shut down")
 	}
 }
+
+// TestWorkerRequiresServer pins the worker subcommand's one mandatory flag:
+// a worker has nowhere to claim from without -server, and the flag package's
+// own "required" pattern in this repo is an explicit validation returning the
+// usage exit code 2.
+func TestWorkerRequiresServer(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"worker"}, &stdout, &stderr)
+
+	if code != 2 {
+		t.Errorf("run(worker) = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "-server") {
+		t.Errorf("stderr = %q, want it to mention -server", stderr.String())
+	}
+}
+
+// TestWorkerRejectsNonPositiveTake pins the validation boundary: a claim
+// width of zero would make Run spawn no loops at all — a worker that silently
+// does nothing is worse than one that refuses to start.
+func TestWorkerRejectsNonPositiveTake(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"worker", "-server", "http://127.0.0.1:1", "-take", "0"}, &stdout, &stderr)
+
+	if code != 2 {
+		t.Errorf("run(worker -take 0) = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "-take") {
+		t.Errorf("stderr = %q, want it to mention -take", stderr.String())
+	}
+}
