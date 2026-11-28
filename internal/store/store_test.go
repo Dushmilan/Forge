@@ -1022,3 +1022,191 @@ func TestSavePreservesLeaseFields(t *testing.T) {
 		t.Fatalf("Save rewrote the heartbeat: %v", got.LastHeartbeat)
 	}
 }
+
+// TestTouchRejectsStaleToken pins the fence on the heartbeat path: only the
+// holder of the current token may extend a lease. A stale worker's heartbeat
+// must be refused, or a zombie could keep a requeued record looking alive.
+func TestTouchRejectsStaleToken(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	if err := s.Touch("j1", 2, now.Add(time.Second)); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatalf("Touch(stale token) = %v, want ErrLeaseLost", err)
+	}
+	got, err := s.Get("j1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !got.LastHeartbeat.Equal(now) {
+		t.Fatalf("stale Touch moved the heartbeat to %v, want %v", got.LastHeartbeat, now)
+	}
+}
+
+// TestTouchRejectsNonRunningRecord pins the liveness half of the contract:
+// Touch only maintains a lease that exists. A pending record has no attempt to
+// keep alive, so it must answer ErrNotRunning; a running one gets its
+// LastHeartbeat refreshed — the signal every TTL check reads.
+func TestTouchRejectsNonRunningRecord(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := s.Touch("j1", 0, now); !errors.Is(err, store.ErrNotRunning) {
+		t.Fatalf("Touch(pending) = %v, want ErrNotRunning", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	later := now.Add(time.Second)
+	if err := s.Touch("j1", 1, later); err != nil {
+		t.Fatalf("Touch(running) error: %v", err)
+	}
+	got, err := s.Get("j1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.LastHeartbeat == nil || !got.LastHeartbeat.Equal(later) {
+		t.Fatalf("LastHeartbeat = %v, want %v", got.LastHeartbeat, later)
+	}
+}
+
+// TestFinishSuccessCompletesLease pins the success exit: the attempt settles
+// as succeeded with its result persisted, the owner is cleared (the lease is
+// spent), and the token is NOT bumped — Finish has no successor to fence, so
+// leaving the number alone keeps the history monotonic.
+func TestFinishSuccessCompletesLease(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	got, err := s.Finish("j1", 1, now.Add(time.Second), store.Outcome{
+		Succeeded: true,
+		Result:    executor.Result{ExitCode: 0, Stdout: "ok"},
+	})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if got.Status != job.StatusSucceeded || got.Result.Stdout != "ok" {
+		t.Fatalf("finish = %s/%q, want succeeded/\"ok\"", got.Status, got.Result.Stdout)
+	}
+	if got.LeaseOwner != "" || got.LeaseToken != 1 {
+		t.Fatalf("lease after finish = %d/%q, want 1/\"\"", got.LeaseToken, got.LeaseOwner)
+	}
+}
+
+// TestFinishFailureSchedulesRetry pins the server-side backoff contract: a
+// failed attempt with a RetryAt goes back to pending with ReadyAt set — the
+// budget (Attempts) is untouched because the next Claim counts the attempt —
+// and the owner is cleared so the record carries no dead lease into the queue.
+func TestFinishFailureSchedulesRetry(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	retryAt := now.Add(100 * time.Millisecond)
+	got, err := s.Finish("j1", 1, now.Add(time.Second), store.Outcome{Err: "exit 1", RetryAt: &retryAt})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if got.Status != job.StatusPending {
+		t.Fatalf("status = %s, want pending", got.Status)
+	}
+	if got.ReadyAt == nil || !got.ReadyAt.Equal(retryAt) {
+		t.Fatalf("ReadyAt = %v, want %v", got.ReadyAt, retryAt)
+	}
+	if got.LeaseOwner != "" {
+		t.Fatalf("LeaseOwner = %q, want cleared", got.LeaseOwner)
+	}
+	if got.Attempts != 1 {
+		t.Fatalf("Attempts = %d, want 1 (unchanged by Finish)", got.Attempts)
+	}
+	if got.Err != "exit 1" {
+		t.Fatalf("Err = %q, want \"exit 1\"", got.Err)
+	}
+}
+
+// TestFinishFailureWithoutRetryFails pins the exhausted exit: no RetryAt
+// means the server already adjudicated the budget, so the record is failed
+// and carries the attempt's error for whoever reads the API next.
+func TestFinishFailureWithoutRetryFails(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+
+	got, err := s.Finish("j1", 1, now.Add(time.Second), store.Outcome{Err: "exit 1"})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if got.Status != job.StatusFailed || got.Err != "exit 1" {
+		t.Fatalf("finish = %s/%q, want failed/\"exit 1\"", got.Status, got.Err)
+	}
+}
+
+// TestFinishRejectsStaleOrNonRunning pins both refusal paths in one place:
+// the fence (stale token → ErrLeaseLost) and the liveness check (a record
+// with no lease to spend → ErrNotRunning). Neither may mutate the record.
+func TestFinishRejectsStaleOrNonRunning(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Finish("j1", 0, now, store.Outcome{Succeeded: true}); !errors.Is(err, store.ErrNotRunning) {
+		t.Fatalf("Finish(pending) = %v, want ErrNotRunning", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if _, err := s.Finish("j1", 2, now, store.Outcome{Succeeded: true}); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatalf("Finish(stale) = %v, want ErrLeaseLost", err)
+	}
+}
+
+// TestClaimAfterRetryBumpsToken pins the re-claim fence: each Claim issues a
+// fresh token, so a zombie from the first attempt is fenced out of the
+// second. The token is the whole safety story of at-least-once delivery.
+func TestClaimAfterRetryBumpsToken(t *testing.T) {
+	s := store.New(t.TempDir())
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	if _, _, err := s.Create(store.Record{ID: "j1", Command: []string{"true"}, Status: job.StatusPending}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := s.Claim("j1", "w-1", now); err != nil {
+		t.Fatalf("first Claim: %v", err)
+	}
+	retryAt := now.Add(time.Second)
+	if _, err := s.Finish("j1", 1, now, store.Outcome{Err: "exit 1", RetryAt: &retryAt}); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	got, err := s.Claim("j1", "w-2", retryAt)
+	if err != nil {
+		t.Fatalf("second Claim: %v", err)
+	}
+	if got.LeaseToken != 2 || got.LeaseOwner != "w-2" || got.Attempts != 2 {
+		t.Fatalf("reclaim = token %d owner %q attempts %d, want 2/\"w-2\"/2", got.LeaseToken, got.LeaseOwner, got.Attempts)
+	}
+}

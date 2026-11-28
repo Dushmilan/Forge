@@ -383,6 +383,103 @@ func (s *Store) Claim(id, owner string, now time.Time) (Record, error) {
 }
 
 /*
+Outcome describes how one leased attempt ended. The server — not the worker —
+decides whether a failure retries: Succeeded settles the record, a failure
+with RetryAt goes back to pending at that instant (the persisted backoff),
+and a failure without one is final. Keeping the decision on this side of the
+wire means a worker that dies cannot lose the retry budget.
+*/
+type Outcome struct {
+	Result    executor.Result
+	Err       string
+	Succeeded bool
+	RetryAt   *time.Time
+}
+
+/*
+Touch renews one record's lease. It is Heartbeat with a fence: the token must
+match the one the current claim issued, so a zombie from an expired attempt
+cannot keep a requeued record looking alive — ErrLeaseLost is what turns a
+remote heartbeat into a kill signal. A pending record has no attempt to keep
+alive, so it answers ErrNotRunning.
+*/
+func (s *Store) Touch(id string, token int64, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	m := s.records
+	r, ok := m[id]
+	if !ok {
+		return fmt.Errorf("store: job %q: %w", id, ErrNotFound)
+	}
+	if r.Status != job.StatusRunning {
+		return fmt.Errorf("store: job %q is %s: %w", id, r.Status, ErrNotRunning)
+	}
+	if r.LeaseToken != token {
+		return fmt.Errorf("store: job %q lease token %d: %w", id, token, ErrLeaseLost)
+	}
+	r.LastHeartbeat = &now
+	m[id] = r
+	return s.writeLocked(m)
+}
+
+/*
+Finish settles one leased attempt and is the fence's payoff: a result with a
+stale token is refused, so an abandoned zombie can never overwrite the work
+of the attempt that replaced it. Success lands in succeeded; a failure with
+RetryAt returns to pending with ReadyAt set (Attempts stays as the budget,
+the next Claim counts the next attempt); every other failure is final. The
+owner is cleared on every exit — a record leaving running carries no lease —
+but the token is left alone, keeping its history monotonic for the next fence.
+*/
+func (s *Store) Finish(id string, token int64, now time.Time, o Outcome) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.loadErr != nil {
+		return Record{}, s.loadErr
+	}
+	m := s.records
+	r, ok := m[id]
+	if !ok {
+		return Record{}, fmt.Errorf("store: job %q: %w", id, ErrNotFound)
+	}
+	if r.Status != job.StatusRunning {
+		return Record{}, fmt.Errorf("store: job %q is %s: %w", id, r.Status, ErrNotRunning)
+	}
+	if r.LeaseToken != token {
+		return Record{}, fmt.Errorf("store: job %q lease token %d: %w", id, token, ErrLeaseLost)
+	}
+	r.Result = o.Result
+	r.Err = o.Err
+	r.LastHeartbeat = &now
+	r.LeaseOwner = ""
+	switch {
+	case o.Succeeded:
+		r.Status = job.StatusSucceeded
+		r.ReadyAt = nil
+	case o.RetryAt != nil:
+		// Copy the caller's instant: the store must not alias caller memory
+		// (a slice header and a pointer are the same Go lesson — share the
+		// pointee and the caller can rewrite the owner's truth).
+		retryAt := *o.RetryAt
+		r.Status = job.StatusPending
+		r.ReadyAt = &retryAt
+	default:
+		r.Status = job.StatusFailed
+		r.ReadyAt = nil
+	}
+	m[id] = r
+	if err := s.writeLocked(m); err != nil {
+		return Record{}, err
+	}
+	return cloneRecord(r), nil
+}
+
+/*
 Heartbeat advances one record's liveness without touching status, result, or
 attempts. It exists so the heartbeat goroutine and the worker never write the
 same fields: two writers, one mutex, no lost update.
