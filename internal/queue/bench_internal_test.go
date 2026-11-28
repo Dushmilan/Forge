@@ -46,6 +46,10 @@ BenchmarkEnqueueDequeueParallel makes mutex contention the measured thing:
 several goroutines claim like the worker pool does. A goroutine that pops and
 finds the heap empty skips a turn rather than failing — another goroutine
 already took the last record, and the next iteration retries.
+Because pop and enqueue take the mutex separately, depth can dip by at most
+one record per contending goroutine; the serial benchmark holds it exactly at
+Capacity. That is the pool's real pattern: workers pop, submissions enqueue,
+in separate critical sections.
 */
 func BenchmarkEnqueueDequeueParallel(b *testing.B) {
 	q := New()
